@@ -112,6 +112,22 @@ pub struct GmMount<E: Exchange> {
     pulse_until: Option<Instant>,
 }
 
+/// Whether a `#:GVN#` version, such as `3.1.16`, is 2.14.9 or newer.
+/// A version that does not parse is let through: the first `:Ginfo#`
+/// still checks the mount.
+pub fn firmware_supported(version: &str) -> bool {
+    let parts: Vec<u32> = version
+        .trim()
+        .split('.')
+        .map_while(|p| p.trim().parse().ok())
+        .collect();
+    if parts.len() < 2 {
+        return true;
+    }
+    let v = (parts[0], parts[1], parts.get(2).copied().unwrap_or(0));
+    v >= (2, 14, 9)
+}
+
 impl<E: Exchange> GmMount<E> {
     pub fn new(exchange: E) -> Result<Self> {
         let mut session = Session::new(exchange);
@@ -124,6 +140,12 @@ impl<E: Exchange> GmMount<E> {
         ensure!(
             !firmware.is_empty() && firmware.len() <= 16,
             "Invalid firmware version {firmware:?}"
+        );
+        // :Ginfo#, which status depends on, arrived in 2.14.9.
+        ensure!(
+            firmware_supported(&firmware),
+            "10Micron firmware {} is too old: 2.14.9 or newer is needed",
+            firmware.trim()
         );
         session.send("#:U2#", Reply::None)?;
         let mut mount = Self {
@@ -279,6 +301,16 @@ mod tests {
             }
             assert!(Instant::now() < end, "timed out: {s:?}");
             std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[test]
+    fn firmware_versions() {
+        for ok in ["2.14.9", "2.15.8", "3.1.16", "3.4", "10.0.0", "unknown"] {
+            assert!(firmware_supported(ok), "{ok}");
+        }
+        for old in ["2.14.8", "2.9.19", "1.0.0"] {
+            assert!(!firmware_supported(old), "{old}");
         }
     }
 

@@ -11,7 +11,7 @@ and safety checks. These drivers add none beyond what the mount firmware enforce
 | ZWO AM3, AM5, AM5N | `regain-zwo` (`mount` feature) | USB serial, 9600 baud | Park goes to the home position with tracking off, as INDI does. The parked state is held by the driver. |
 | iOptron CEM26, GEM28, CEM40, GEM45, CEM60, CEM70, CEM120 and EC versions, HEM series | `regain-ioptron` | USB serial, 115200 baud (older mounts 9600) | Command language V3. Home is the zero position (`:MH#`). |
 | Sky-Watcher EQ6-R, HEQ5, EQ8, AZ-EQ6 (EQ mode) and family | `regain-skywatcher` | EQMOD cable or USB, 9600 baud (USB mounts 115200) | The driver converts encoder steps to sky coordinates, runs slews and times guide pulses. It needs `--site`. |
-| 10Micron GM1000HPS to GM4000HPS | `regain-10micron` | TCP port 3490, or serial | Firmware 2.14.9 or newer. The mount's clock, limits and model are its own. The driver sets the site. |
+| 10Micron GM1000HPS to GM4000HPS | `regain-10micron` | TCP port 3490, or serial | Firmware 2.14.9 or newer; older firmware is refused on connect. The mount's clock, limits and model are its own. The driver sets the site. To run beside another program that holds port 3490, connect to the second command port: `--tcp HOST:3492`. |
 
 ## Use them from NINA, ASCOM and Alpaca clients
 
@@ -114,6 +114,9 @@ the declination.
 
 The protocols were read from INDI's `lx200am5`, `ioptronv3`, `lx200_10micron` and
 `skywatcherAPI` drivers, with Green Swamp Server read for Sky-Watcher
-behaviour. They were read for behaviour only: no code is taken from them.
+behaviour. The 10Micron driver was also checked against MountMonitor's
+protocol module (MIT, written against 10Micron's protocol 2.15.8 and tested
+on firmware 3.2.5 and 3.4); it agrees on every command both use, and its
+Gstat tables were not used because they disagree with each other. They were read for behaviour only: no code is taken from them.
 Behaviour that differs between firmware versions follows INDI's current
 drivers.
