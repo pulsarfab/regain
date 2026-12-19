@@ -64,7 +64,7 @@ impl Simulation {
             }
             "GEP" => {
                 let dec = (m.position.dec_degrees.abs() * 360_000.0).round() as u64;
-                let ra = (m.position.ra_hours * 15.0 * 360_000.0).round() as u64 % 46_656_000;
+                let ra = (m.position.ra_hours * 15.0 * 360_000.0).round() as u64 % 129_600_000;
                 let sign = if m.position.dec_degrees < 0.0 {
                     '-'
                 } else {

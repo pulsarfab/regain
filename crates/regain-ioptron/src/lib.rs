@@ -352,6 +352,18 @@ mod tests {
     }
 
     #[test]
+    fn reports_right_ascension_past_eight_hours() {
+        // :GEP# carries RA up to 129,599,999 hundredths of an arcsecond.
+        let mut m = IoptronMount::new(simulation::new()).unwrap();
+        m.exchange_mut().mount.position = Equatorial {
+            ra_hours: 22.0,
+            dec_degrees: 10.0,
+        };
+        let ra = m.status().unwrap().position.ra_hours;
+        assert!((ra - 22.0).abs() < 1e-3, "{ra}");
+    }
+
+    #[test]
     fn slews_guides_parks_and_homes() {
         let mut m = IoptronMount::new(simulation::new()).unwrap();
         assert_eq!(m.identity().model, "iOptron CEM40");

@@ -298,7 +298,7 @@ tested on Windows USB 3 only. See [USB 2 support and validation](docs/usb2-camer
 | **[Pegasus Astro Falcon V2](docs/falcon-v2.md)** | USB serial | Rotation, sync, reverse, origin reset and explicit multi-turn; hardware tested on Windows through NINA, ASCOM and Alpaca |
 | **Deep Sky Dad OFP2** | USB serial | Cover open/close/halt and panel brightness |
 | **Wanderer Astro ETA M54** | USB serial | Back focus preserving tilt, three point targets; no hardware halt. Physical movement validation pending. |
-| **[Mounts (preview)](docs/mounts.md)**: ZWO AM3/AM5/AM5N, iOptron CEM/GEM/HEM, Sky-Watcher EQ family, 10Micron GM | USB serial; 10Micron TCP | Slew, sync, abort, tracking, pulse guiding, guide rate, park, home and site, in the `regain-device` worker only. Tested against protocol simulators; physical acceptance pending. |
+| **[Mounts (preview)](docs/mounts.md)**: ZWO AM3/AM5/AM5N, iOptron CEM/GEM/HEM, Sky-Watcher EQ family, 10Micron GM | USB serial; 10Micron TCP | Slew, sync, abort, tracking, pulse guiding, guide rate, park, home and site. Served as Alpaca telescopes by `regain-alpaca`, so NINA, ASCOM Platform 7 clients and Alpaca clients can use them. Tested against protocol simulators; physical acceptance pending. |
 
 See [hardware support](https://pulsarfab.com/docs/regain/hardware.html) for supported
 accessory variants and setup requirements. SDK-free cameras still need the OS

@@ -1158,7 +1158,11 @@ name = "regain-device"
 version = "0.6.2"
 dependencies = [
  "anyhow",
+ "axum",
+ "http-body-util",
  "regain-10micron",
+ "regain-alpaca",
+ "regain-core",
  "regain-deepskydad",
  "regain-ioptron",
  "regain-mount",
@@ -1169,6 +1173,9 @@ dependencies = [
  "regain-wanderer",
  "regain-zwo",
  "serde_json",
+ "tempfile",
+ "tokio",
+ "tower",
 ]
 
 [[package]]

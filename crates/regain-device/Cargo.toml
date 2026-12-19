@@ -27,3 +27,11 @@ regain-10micron.workspace = true
 
 [dev-dependencies]
 serde_json = "1"
+# Path only: the Alpaca telescope test drives these workers through the real server.
+regain-alpaca = { path = "../regain-alpaca" }
+regain-core.workspace = true
+axum = "0.8"
+tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
+tower = { version = "0.5", features = ["util"] }
+http-body-util = "0.1"
+tempfile = "3"

@@ -13,6 +13,44 @@ and safety checks. These drivers add none beyond what the mount firmware enforce
 | Sky-Watcher EQ6-R, HEQ5, EQ8, AZ-EQ6 (EQ mode) and family | `regain-skywatcher` | EQMOD cable or USB, 9600 baud (USB mounts 115200) | The driver converts encoder steps to sky coordinates, runs slews and times guide pulses. It needs `--site`. |
 | 10Micron GM1000HPS to GM4000HPS | `regain-10micron` | TCP port 3490, or serial | Firmware 2.14.9 or newer. The mount's clock, limits and model are its own. The driver sets the site. |
 
+## Use them from NINA, ASCOM and Alpaca clients
+
+`regain-alpaca` serves each configured mount as an Alpaca Telescope
+(ITelescopeV3). Start the server, open `http://127.0.0.1:11111/setup/mounts`,
+add a mount, and give it a serial port (with an optional baud rate) or a
+network address, plus the site. Each slot keeps its device number and UUID.
+The setup page refuses changes while a client is connected.
+
+- **NINA**: in Equipment → Telescope, choose the regain mount from the Alpaca
+  devices NINA discovers. NINA can send the site and time on connect.
+- **Other ASCOM clients** (PHD2, SGP, Voyager, TheSkyX and so on): the ASCOM
+  Platform 7 Chooser lists discovered Alpaca devices and creates the COM
+  driver for them. Pick the regain telescope there.
+- **Alpaca clients** connect to `/api/v1/telescope/N/...` directly.
+
+Discovery answers on UDP 32227 and lists only slots with an address set. The
+listener and the absence of authentication are the same as for regain's
+cameras, described in [ASCOM cameras](ascom.md#run-alpaca).
+
+What the telescope does:
+
+| ASCOM | regain |
+| --- | --- |
+| RightAscension, Declination, Slewing, Tracking, AtPark, AtHome, SideOfPier, IsPulseGuiding | The worker's `status`, read at most four times a second |
+| SlewToCoordinates, SlewToTarget | Return when the mount stops, with the device lock released so AbortSlew gets through. They give up and abort after five minutes. |
+| SlewToCoordinatesAsync, SlewToTargetAsync, SyncToCoordinates, SyncToTarget, AbortSlew | Passed to the worker. A slew needs tracking on, as ASCOM requires. |
+| PulseGuide, GuideRateRightAscension/Declination | 1 to 9999 ms. Both guide rates set the mount's single rate, 0.1 to 1.0 × sidereal. |
+| Park, Unpark, FindHome | Park and FindHome wait for the mount to arrive. Motion while parked is refused with ASCOM's parked error. |
+| SiteLatitude, SiteLongitude, SiteElevation | Saved in the slot. Latitude and longitude are also sent to mounts that take a site. |
+| UTCDate | Reads this computer's clock. Setting it sends the time to ZWO and iOptron mounts. |
+| SiderealTime, Altitude, Azimuth | Computed from this computer's clock and the slot's site |
+| EquatorialSystem, AlignmentMode | JNow, German polar |
+| MoveAxis, SetPark, SideOfPier (set), alt-az slews, tracking rates other than sidereal, refraction | Not implemented |
+
+The `Regain.Mount.Status` action returns the worker's status, identity and
+capabilities as JSON. Disconnecting the last client closes the worker. That
+stops any slew and leaves tracking as it was.
+
 ## Worker
 
 Each mount runs in its own `regain-device` process:

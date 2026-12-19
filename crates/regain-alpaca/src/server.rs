@@ -32,6 +32,7 @@ pub struct Server {
     pub profiles: Arc<Profiles>,
     pub runtime: Runtime,
     rotators: Mutex<HashMap<usize, Arc<crate::rotator::Rotator>>>,
+    telescopes: Mutex<HashMap<usize, Arc<crate::telescope::Telescope>>>,
     pub filterwheel: crate::accessory::Accessory,
     pub qhy_wheel: crate::accessory::Accessory,
     focusers: Mutex<HashMap<usize, Arc<crate::accessory::Accessory>>>,
@@ -145,6 +146,7 @@ impl Server {
             ),
             focusers: Mutex::new(HashMap::new()),
             rotators: Mutex::new(HashMap::new()),
+            telescopes: Mutex::new(HashMap::new()),
             profiles,
             runtime,
             log,
@@ -203,6 +205,50 @@ impl Server {
                         format!("Device is already selected by rotator {}", slot.number),
                     ));
                 }
+            }
+        }
+        Ok(())
+    }
+    fn telescope(&self, number: usize) -> Result<Arc<crate::telescope::Telescope>> {
+        self.profiles
+            .mounts
+            .get(number)
+            .ok_or_else(|| error(0x401, "Unknown mount slot"))?;
+        Ok(self
+            .telescopes
+            .lock()
+            .unwrap()
+            .entry(number)
+            .or_insert_with(|| {
+                Arc::new(crate::telescope::Telescope::new(
+                    number,
+                    self.runtime.directory.clone(),
+                    self.runtime.simulate,
+                ))
+            })
+            .clone())
+    }
+    /// Two slots may not open the same serial port or address at once.
+    async fn check_mount_address(&self, number: usize) -> Result<()> {
+        let Some(target) = self.profiles.mounts.get(number) else {
+            return Err(error(0x401, "Unknown mount slot"));
+        };
+        let address = target.port.clone().or(target.tcp.clone());
+        if self.runtime.simulate || address.is_none() {
+            return Ok(());
+        }
+        for other in self.profiles.mounts.all() {
+            if other.number != number
+                && other.port.clone().or(other.tcp.clone()) == address
+                && self.telescope(other.number)?.connected().await
+            {
+                return Err(error(
+                    0x40b,
+                    format!(
+                        "Mount {} is already connected on that address",
+                        other.number
+                    ),
+                ));
             }
         }
         Ok(())
@@ -294,6 +340,10 @@ impl Server {
         let rotators: Vec<_> = self.rotators.lock().unwrap().values().cloned().collect();
         for rotator in rotators {
             rotator.shutdown().await;
+        }
+        let telescopes: Vec<_> = self.telescopes.lock().unwrap().values().cloned().collect();
+        for telescope in telescopes {
+            telescope.shutdown().await;
         }
         self.filterwheel.shutdown().await;
         self.qhy_wheel.shutdown().await;
@@ -467,6 +517,23 @@ impl Server {
                 post(rotator_discover_slot),
             )
             .route(
+                "/api/v1/telescope/{slot}/{member}",
+                get(telescope_get).put(telescope_put),
+            )
+            .route("/setup/v1/telescope/{slot}/setup", get(mounts_page))
+            .route("/setup/mounts", get(mounts_page_all))
+            .route(
+                "/mounts.js",
+                get(|| async {
+                    (
+                        [(axum::http::header::CONTENT_TYPE, "text/javascript")],
+                        include_str!("../web/mounts.js"),
+                    )
+                }),
+            )
+            .route("/setup/api/mounts", get(mounts_setup).post(mount_add))
+            .route("/setup/api/mounts/{slot}", post(mount_configure))
+            .route(
                 "/api/v1/{accessory}/{slot}/{member}",
                 get(accessory_get).put(accessory_put),
             )
@@ -597,6 +664,12 @@ async fn management(
                     Ok(None) => (),
                     Err(e) => return Json(failure(e, id, s.next())).into_response(),
                 };
+            }
+            for slot in s.profiles.mounts.all() {
+                match s.telescope(slot.number) {
+                    Ok(t) => devices.extend(t.configured(&slot)),
+                    Err(e) => return Json(failure(e, id, s.next())).into_response(),
+                }
             }
             let mut accessories = vec![
                 s.filterwheel.configured().await,
@@ -1205,6 +1278,152 @@ async fn rotator_discover_slot(
                 }
             }
             s.rotator(slot)?.discover().await
+        }
+        .await,
+    )
+}
+
+async fn telescope_get(
+    State(s): State<Arc<Server>>,
+    Path((slot, member)): Path<(usize, String)>,
+    RawQuery(q): RawQuery,
+) -> Response {
+    let params = match crate::protocol::query(q.as_deref().unwrap_or("")) {
+        Ok(params) => params,
+        Err(status) => return status.into_response(),
+    };
+    telescope_request(s, slot, member, false, params).await
+}
+async fn telescope_put(
+    State(s): State<Arc<Server>>,
+    Path((slot, member)): Path<(usize, String)>,
+    headers: HeaderMap,
+    body: String,
+) -> Response {
+    if !headers
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.starts_with("application/x-www-form-urlencoded"))
+    {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    let params = match crate::protocol::form("telescope", &member, &body) {
+        Ok(params) => params,
+        Err(status) => return status.into_response(),
+    };
+    telescope_request(s, slot, member, true, params).await
+}
+async fn telescope_request(
+    s: Arc<Server>,
+    slot: usize,
+    member: String,
+    put: bool,
+    p: Params,
+) -> Response {
+    if !crate::protocol::known_member("telescope", &member, put)
+        || member != member.to_lowercase()
+        || s.profiles.mounts.get(slot).is_none()
+    {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let mut id = 0;
+    let result = async {
+        id = p.optional_id("ClientTransactionID")?;
+        let telescope = s.telescope(slot)?;
+        if member == "connected" && put {
+            // Connection changes are serialized; motion requests are not, so
+            // a long synchronous slew never blocks AbortSlew or other devices.
+            let _gate = s.connections.lock().await;
+            if p.boolean("Connected")? {
+                s.check_mount_address(slot).await?;
+            }
+            return telescope
+                .request(&s.profiles.mounts, slot, &member, put, &p)
+                .await;
+        }
+        telescope
+            .request(&s.profiles.mounts, slot, &member, put, &p)
+            .await
+    }
+    .await;
+    Json(match result {
+        Ok(v) => envelope(v, id, s.next()),
+        Err(e) => failure(e, id, s.next()),
+    })
+    .into_response()
+}
+async fn mounts_page(State(s): State<Arc<Server>>, Path(slot): Path<usize>) -> Response {
+    if s.profiles.mounts.get(slot).is_none() {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    axum::response::Html(include_str!("../web/mounts.html")).into_response()
+}
+async fn mounts_page_all() -> axum::response::Html<&'static str> {
+    axum::response::Html(include_str!("../web/mounts.html"))
+}
+async fn mounts_setup(State(s): State<Arc<Server>>) -> Response {
+    setup_result(
+        async {
+            let mut rows = vec![];
+            for slot in s.profiles.mounts.all() {
+                rows.push(s.telescope(slot.number)?.setup(&slot).await);
+            }
+            Ok(json!(rows))
+        }
+        .await,
+    )
+}
+async fn mount_add(
+    State(s): State<Arc<Server>>,
+    headers: HeaderMap,
+    Json(v): Json<Value>,
+) -> Response {
+    if !setup_allowed(&headers) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    setup_result((|| {
+        Ok(json!({"slot":s.profiles.mounts.add(serde_json::from_value(v["vendor"].clone())?)?}))
+    })())
+}
+async fn mount_configure(
+    State(s): State<Arc<Server>>,
+    Path(slot): Path<usize>,
+    headers: HeaderMap,
+    Json(v): Json<Value>,
+) -> Response {
+    if !setup_allowed(&headers) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let _gate = s.connections.lock().await;
+    setup_result(
+        async {
+            let current = s
+                .profiles
+                .mounts
+                .get(slot)
+                .ok_or_else(|| error(0x401, "Unknown mount slot"))?;
+            if s.telescope(slot)?.connected().await {
+                return Err(error(
+                    0x40b,
+                    "Disconnect the mount before changing its setup",
+                ));
+            }
+            let mut next: crate::telescope::MountSlot = serde_json::from_value(json!({
+                "number": slot,
+                "vendor": current.vendor,
+                "uniqueId": current.unique_id,
+                "port": v["port"],
+                "tcp": v["tcp"],
+                "baud": v["baud"],
+                "site": v["site"],
+            }))?;
+            for field in [&mut next.port, &mut next.tcp] {
+                if field.as_deref().is_some_and(|v| v.trim().is_empty()) {
+                    *field = None;
+                }
+            }
+            s.profiles.mounts.update(next)?;
+            Ok(Value::Null)
         }
         .await,
     )
