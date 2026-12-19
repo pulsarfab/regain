@@ -1,0 +1,20 @@
+[package]
+name = "regain-mount"
+description = "Shared mount types, LX200 framing, a simulated mount and the mount worker for PulsarFab regain"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme = "README.md"
+keywords = ["astronomy", "telescope", "mount", "lx200", "serial"]
+categories = ["science", "hardware-support"]
+
+[dependencies]
+anyhow = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+regain-transport.workspace = true
+regain-worker.workspace = true

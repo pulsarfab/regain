@@ -1099,6 +1099,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "regain-10micron"
+version = "0.6.2"
+dependencies = [
+ "anyhow",
+ "regain-mount",
+]
+
+[[package]]
 name = "regain-alpaca"
 version = "0.6.2"
 dependencies = [
@@ -1150,12 +1158,17 @@ name = "regain-device"
 version = "0.6.2"
 dependencies = [
  "anyhow",
+ "regain-10micron",
  "regain-deepskydad",
+ "regain-ioptron",
+ "regain-mount",
  "regain-pegasus",
  "regain-qhy",
+ "regain-skywatcher",
  "regain-transport",
  "regain-wanderer",
  "regain-zwo",
+ "serde_json",
 ]
 
 [[package]]
@@ -1193,6 +1206,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "regain-ioptron"
+version = "0.6.2"
+dependencies = [
+ "anyhow",
+ "regain-mount",
+]
+
+[[package]]
+name = "regain-mount"
+version = "0.6.2"
+dependencies = [
+ "anyhow",
+ "regain-transport",
+ "regain-worker",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "regain-pegasus"
 version = "0.6.2"
 dependencies = [
@@ -1214,6 +1246,15 @@ dependencies = [
  "regain-worker",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "regain-skywatcher"
+version = "0.6.2"
+dependencies = [
+ "anyhow",
+ "regain-mount",
+ "regain-transport",
 ]
 
 [[package]]
@@ -1257,6 +1298,7 @@ dependencies = [
  "libloading",
  "nusb",
  "regain-core",
+ "regain-mount",
  "regain-transport",
  "regain-worker",
  "serde",

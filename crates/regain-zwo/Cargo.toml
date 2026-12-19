@@ -13,12 +13,13 @@ keywords = ["astronomy", "astrophotography", "zwo", "camera", "usb"]
 categories = ["science", "hardware-support"]
 
 [features]
-default = ["asi-direct", "asi-sdk", "caa", "accessories"]
+default = ["asi-direct", "asi-sdk", "caa", "accessories", "mount"]
 asi-direct = ["dep:regain-core", "dep:sha2", "dep:nusb", "dep:libc", "dep:windows-sys", "windows-sys?/Win32_System_IO", "windows-sys?/Win32_System_Threading", "windows-sys?/Win32_System_LibraryLoader"]
 asi-sdk = ["dep:libloading", "dep:libc", "dep:regain-core", "dep:windows-sys", "windows-sys?/Win32_System_IO", "windows-sys?/Win32_System_Threading", "windows-sys?/Win32_System_LibraryLoader", "windows-sys?/Win32_System_Memory", "windows-sys?/Win32_System_Diagnostics_Debug"]
 hid = ["dep:libc", "dep:windows-sys", "windows-sys?/Win32_Devices_HumanInterfaceDevice"]
 caa = ["hid"]
 accessories = ["hid"]
+mount = ["dep:regain-mount"]
 
 [dependencies]
 regain-core = { workspace = true, optional = true }
@@ -27,6 +28,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 regain-worker.workspace = true
 regain-transport.workspace = true
+regain-mount = { workspace = true, optional = true }
 sha2 = { version = "0.10", optional = true }
 libloading = { version = "0.9", optional = true }
 

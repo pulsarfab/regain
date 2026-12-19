@@ -1,0 +1,81 @@
+# Native mount drivers
+
+Preview. These drivers are tested only against protocol simulators. Before
+anyone relies on them, each needs physical acceptance: slews, limits, meridian
+behaviour, park and guiding on a real mount, watched by someone who can cut its
+power. Clients that move the mount unattended keep their own horizon, meridian
+and safety checks. These drivers add none beyond what the mount firmware enforces.
+
+| Mount | Crate | Connection | Notes |
+| --- | --- | --- | --- |
+| ZWO AM3, AM5, AM5N | `regain-zwo` (`mount` feature) | USB serial, 9600 baud | Park goes to the home position with tracking off, as INDI does. The parked state is held by the driver. |
+| iOptron CEM26, GEM28, CEM40, GEM45, CEM60, CEM70, CEM120 and EC versions, HEM series | `regain-ioptron` | USB serial, 115200 baud (older mounts 9600) | Command language V3. Home is the zero position (`:MH#`). |
+| Sky-Watcher EQ6-R, HEQ5, EQ8, AZ-EQ6 (EQ mode) and family | `regain-skywatcher` | EQMOD cable or USB, 9600 baud (USB mounts 115200) | The driver converts encoder steps to sky coordinates, runs slews and times guide pulses. It needs `--site`. |
+| 10Micron GM1000HPS to GM4000HPS | `regain-10micron` | TCP port 3490, or serial | Firmware 2.14.9 or newer. The mount's clock, limits and model are its own. The driver sets the site. |
+
+## Worker
+
+Each mount runs in its own `regain-device` process:
+
+```sh
+regain-device zwo mount serve --port COM4
+regain-device ioptron mount serve --port /dev/ttyUSB0 --baud 115200
+regain-device skywatcher mount serve --port COM3 --site 40.0,-75.0
+regain-device 10micron mount serve --tcp 192.168.1.50
+regain-device zwo mount status --simulate
+```
+
+`status` prints the identity and one status reading, then exits. `serve` takes
+one JSON request per line on stdin and answers each with
+`{"ok":true,"result":...}` or `{"ok":false,"error":"..."}`:
+
+| Request | Result |
+| --- | --- |
+| `{"command":"identity"}` | `{"model","firmware"}` |
+| `{"command":"capabilities"}` | Which of park, unpark, home, sync, pulse_guide, set_guide_rate, set_site, set_time this mount supports |
+| `{"command":"status"}` | `position {ra_hours, dec_degrees}`, `pier_side` (ASCOM's east or west), `tracking`, `slewing`, `parked`, `at_home`, `pulse_guiding`, `guide_rate`, `fault` |
+| `{"command":"slew","ra_hours":5.5,"dec_degrees":22}` | Starts a slew; poll `status` for `slewing: false`. Mounts start tracking when the slew ends. |
+| `{"command":"sync","ra_hours":5.5,"dec_degrees":22}` | |
+| `{"command":"abort"}` | Stops slews and motion; sent even after a fault |
+| `{"command":"tracking","enabled":true}` | |
+| `{"command":"pulse","direction":"north","ms":500}` | 1 to 9999 ms. Sky-Watcher returns when the pulse ends; the others return as it starts. |
+| `{"command":"guide_rate","rate":0.5}` | A fraction of sidereal |
+| `{"command":"park"}`, `{"command":"unpark"}`, `{"command":"home"}` | |
+| `{"command":"site","latitude":40,"longitude":-75}` | Degrees, east longitude positive |
+| `{"command":"time","unix_seconds":1766102400,"utc_offset_hours":-8}` | ZWO and iOptron only |
+
+Unknown fields are refused. When stdin closes, the worker stops any slew and
+exits. It leaves tracking as it was. Coordinates are as the mount reports
+them: JNow for every mount here.
+
+## Faults
+
+Writes are never retried. A failed exchange, a reply that does not frame, or an
+unexpected acknowledgement latches a session fault. After that the worker sends
+nothing but stops until it is restarted. A refusal the protocol defines, such
+as a slew below the horizon or outside limits, is reported as an error but is
+not a fault. 10Micron conditions that stop the mount appear in `fault` without
+latching: motors too cold, needing confirmation at the hand pad, or a mount
+error.
+
+## Sky-Watcher geometry
+
+The motor controller reports encoder steps, with 0x800000 at power-on. The
+driver takes the power-on position as home, with the counterweight down and the
+telescope at the pole. It computes hour angle and declination from axis angles,
+the computer's clock and the given site. Slews pick the side that keeps the
+counterweight below the RA axis: the normal side, ASCOM's pier East, for
+positive hour angles. A slew is followed by one corrective goto for the sky's
+turn, then RA tracking at the sidereal rate. Guide pulses change the RA rate by
+the guide rate, or run the Dec axis at it, for the pulse's length. Sync is an
+offset in the driver. Park returns to the power-on position. Both are lost when
+the worker exits. The southern hemisphere mirrors the tracking direction and
+the declination.
+
+## Sources
+
+The protocols were read from INDI's `lx200am5`, `ioptronv3`, `lx200_10micron` and
+`skywatcherAPI` drivers, with Green Swamp Server read for Sky-Watcher
+behaviour. They were read for behaviour only: no code is taken from them.
+Behaviour that differs between firmware versions follows INDI's current
+drivers.

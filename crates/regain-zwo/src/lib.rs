@@ -5,6 +5,8 @@ pub mod accessories;
 pub mod caa;
 #[cfg(feature = "hid")]
 pub mod hid;
+#[cfg(feature = "mount")]
+pub mod mount;
 
 #[cfg(any(feature = "asi-direct", feature = "asi-sdk"))]
 pub mod asi;

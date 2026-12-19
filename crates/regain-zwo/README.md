@@ -2,8 +2,11 @@
 
 ZWO ASI camera backends, CAA rotator, EFW filter wheel and EAF focuser.
 
-Features: `asi-direct`, `asi-sdk`, `caa`, `accessories` (all enabled by default).
-The `hid` module is shared by ZWO accessories.
+Features: `asi-direct`, `asi-sdk`, `caa`, `accessories`, `mount` (all enabled by
+default). The `hid` module is shared by ZWO accessories. The `mount` module
+drives AM3, AM5 and AM5N mounts over their LX200-style serial protocol; it is
+tested against its simulator only, and physical acceptance is pending. See the
+[mount guide](https://github.com/pulsarfab/regain/blob/main/docs/mounts.md).
 
 The [ASI585MM Pro backend](https://github.com/pulsarfab/regain/blob/main/docs/asi585mm-pro.md)
 shares the same capture, calibration, replay, and video machinery, with a mono

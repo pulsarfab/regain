@@ -1,0 +1,18 @@
+[package]
+name = "regain-skywatcher"
+description = "SDK-free Sky-Watcher motor controller protocol (EQMOD) for PulsarFab regain"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme = "README.md"
+keywords = ["astronomy", "telescope", "mount", "skywatcher", "eqmod"]
+categories = ["science", "hardware-support"]
+
+[dependencies]
+anyhow = "1"
+regain-mount.workspace = true
+regain-transport.workspace = true

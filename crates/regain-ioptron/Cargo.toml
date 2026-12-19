@@ -1,0 +1,17 @@
+[package]
+name = "regain-ioptron"
+description = "SDK-free iOptron mount protocol (command language V3) for PulsarFab regain"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme = "README.md"
+keywords = ["astronomy", "telescope", "mount", "ioptron", "serial"]
+categories = ["science", "hardware-support"]
+
+[dependencies]
+anyhow = "1"
+regain-mount.workspace = true

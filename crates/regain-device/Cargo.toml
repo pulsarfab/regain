@@ -20,3 +20,10 @@ regain-qhy.workspace = true
 regain-pegasus.workspace = true
 regain-deepskydad.workspace = true
 regain-wanderer.workspace = true
+regain-mount.workspace = true
+regain-ioptron.workspace = true
+regain-skywatcher.workspace = true
+regain-10micron.workspace = true
+
+[dev-dependencies]
+serde_json = "1"

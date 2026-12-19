@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/regain-device", "crates/regain-core", "crates/regain-alpaca", "crates/regain-zwo", "crates/regain-qhy", "crates/regain-pegasus", "crates/regain-deepskydad", "crates/regain-wanderer", "crates/regain-transport", "crates/regain-worker", "crates/regain-hub"]
+members = ["crates/regain-device", "crates/regain-core", "crates/regain-alpaca", "crates/regain-zwo", "crates/regain-qhy", "crates/regain-pegasus", "crates/regain-deepskydad", "crates/regain-wanderer", "crates/regain-transport", "crates/regain-worker", "crates/regain-mount", "crates/regain-10micron", "crates/regain-ioptron", "crates/regain-skywatcher", "crates/regain-hub"]
 resolver = "3"
 
 [workspace.package]
@@ -21,4 +21,8 @@ regain-qhy = { path = "crates/regain-qhy", version = "=0.6.2" }
 regain-transport = { path = "crates/regain-transport", version = "=0.6.2" }
 regain-wanderer = { path = "crates/regain-wanderer", version = "=0.6.2" }
 regain-worker = { path = "crates/regain-worker", version = "=0.6.2" }
+regain-mount = { path = "crates/regain-mount", version = "=0.6.2" }
+regain-10micron = { path = "crates/regain-10micron", version = "=0.6.2" }
+regain-ioptron = { path = "crates/regain-ioptron", version = "=0.6.2" }
+regain-skywatcher = { path = "crates/regain-skywatcher", version = "=0.6.2" }
 regain-zwo = { path = "crates/regain-zwo", version = "=0.6.2" }
