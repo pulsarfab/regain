@@ -31,6 +31,10 @@ use protocol::{DEC, Motor, RA, ZERO, hex24, parse_status, parse24};
 /// The EQMOD cable rate; mounts with a built-in USB port use 115200.
 pub const BAUD: u32 = 9600;
 const SIDEREAL_DEG_PER_SECOND: f64 = SIDEREAL_ARCSEC_PER_SECOND / 3600.0;
+/// Corrective gotos after a slew. The sky turns during the slew and while
+/// the stopped axes wait for the next poll to start tracking; tracking
+/// starts at the first poll that finds the mount within an arcsecond.
+const MAX_CORRECTIONS: u8 = 8;
 
 /// Mechanical axis angles in degrees: zero is the power-on home position.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -104,7 +108,8 @@ pub struct SkyWatcher<M: Motor> {
     guide_rate: f64,
     /// Sync offset: RA hours and Dec degrees added to the axes' sky.
     offset: (f64, f64),
-    slew: Option<(Goal, bool)>,
+    /// The goal, and how many corrective gotos have been made toward it.
+    slew: Option<(Goal, u8)>,
     tracking: bool,
     parked: bool,
     pulse_until: Option<Instant>,
@@ -287,7 +292,7 @@ impl<M: Motor> SkyWatcher<M> {
         self.tracking = false;
         self.goto_axis(RA, axes.ra)?;
         self.goto_axis(DEC, axes.dec)?;
-        self.slew = Some((goal, false));
+        self.slew = Some((goal, 0));
         Ok(())
     }
 
@@ -301,10 +306,10 @@ impl<M: Motor> SkyWatcher<M> {
         Ok(())
     }
 
-    /// Advances a slew: one corrective goto for the sky's turn during the
-    /// first, then tracking.
+    /// Advances a slew: corrective gotos for the sky's turn during the
+    /// last, each shorter than the one before, then tracking.
     fn advance(&mut self) -> Result<()> {
-        let Some((goal, corrected)) = self.slew else {
+        let Some((goal, corrections)) = self.slew else {
             return Ok(());
         };
         if self.running(RA)? || self.running(DEC)? {
@@ -315,10 +320,10 @@ impl<M: Motor> SkyWatcher<M> {
                 let want = to_axes(raw, self.lst(), self.north());
                 let have = self.axes()?;
                 let off = (want.ra - have.ra).abs().max((want.dec - have.dec).abs());
-                if !corrected && off > 5.0 / 3600.0 {
+                if corrections < MAX_CORRECTIONS && off > 1.0 / 3600.0 {
                     self.goto_axis(RA, want.ra)?;
                     self.goto_axis(DEC, want.dec)?;
-                    self.slew = Some((goal, true));
+                    self.slew = Some((goal, corrections + 1));
                     return Ok(());
                 }
                 self.slew = None;
