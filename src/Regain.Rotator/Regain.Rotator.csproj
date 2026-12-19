@@ -11,5 +11,5 @@
   <ItemGroup><EmbeddedResource Include="../../contracts/camera-recovery.json" LogicalName="Regain.CameraRecovery.json" /></ItemGroup>
   <ItemGroup><InternalsVisibleTo Include="Regain.NINA.Tests" /><InternalsVisibleTo Include="Regain.Hub.Client.Fixture" /></ItemGroup>
   <ItemGroup Condition="'$(TargetFramework)' != 'net48'"><PackageReference Include="System.Text.Json" Version="9.0.5" /></ItemGroup>
-  <ItemGroup Condition="'$(TargetFramework)' == 'net48'"><PackageReference Include="System.Text.Json" Version="10.0.8" /></ItemGroup>
+  <ItemGroup Condition="'$(TargetFramework)' == 'net48'"><PackageReference Include="System.Text.Json" Version="10.0.16" /></ItemGroup>
 </Project>
