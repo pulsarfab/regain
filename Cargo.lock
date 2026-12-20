@@ -1100,7 +1100,7 @@ dependencies = [
 
 [[package]]
 name = "regain-10micron"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "anyhow",
  "regain-mount",
@@ -1108,7 +1108,7 @@ dependencies = [
 
 [[package]]
 name = "regain-alpaca"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "anyhow",
  "axum",
@@ -1129,7 +1129,7 @@ dependencies = [
 
 [[package]]
 name = "regain-core"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "anyhow",
  "chrono",
@@ -1144,7 +1144,7 @@ dependencies = [
 
 [[package]]
 name = "regain-deepskydad"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "anyhow",
  "regain-transport",
@@ -1155,7 +1155,7 @@ dependencies = [
 
 [[package]]
 name = "regain-device"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "anyhow",
  "axum",
@@ -1180,7 +1180,7 @@ dependencies = [
 
 [[package]]
 name = "regain-hub"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "anyhow",
  "axum",
@@ -1214,7 +1214,7 @@ dependencies = [
 
 [[package]]
 name = "regain-ioptron"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "anyhow",
  "regain-mount",
@@ -1223,7 +1223,7 @@ dependencies = [
 
 [[package]]
 name = "regain-mount"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "anyhow",
  "regain-transport",
@@ -1235,7 +1235,7 @@ dependencies = [
 
 [[package]]
 name = "regain-pegasus"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "anyhow",
  "regain-transport",
@@ -1246,7 +1246,7 @@ dependencies = [
 
 [[package]]
 name = "regain-qhy"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "anyhow",
  "libloading",
@@ -1259,7 +1259,7 @@ dependencies = [
 
 [[package]]
 name = "regain-skywatcher"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "anyhow",
  "regain-mount",
@@ -1270,7 +1270,7 @@ dependencies = [
 
 [[package]]
 name = "regain-transport"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "anyhow",
  "nusb",
@@ -1283,7 +1283,7 @@ dependencies = [
 
 [[package]]
 name = "regain-wanderer"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "anyhow",
  "regain-transport",
@@ -1294,7 +1294,7 @@ dependencies = [
 
 [[package]]
 name = "regain-worker"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "anyhow",
  "serde_json",
@@ -1302,7 +1302,7 @@ dependencies = [
 
 [[package]]
 name = "regain-zwo"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "anyhow",
  "libc",
