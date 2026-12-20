@@ -247,6 +247,77 @@ async fn every_vendor_works_as_an_alpaca_telescope() {
             }
         }
 
+        // Where the mount is: its position state, homing and setting home.
+        let vendor = ["zwo", "ioptron", "skywatcher", "10micron"][slot];
+        let state = async |router: &Router| -> Value {
+            let v = put(
+                router,
+                slot,
+                "action",
+                "Action=Regain.Mount.Status&Parameters=",
+            )
+            .await;
+            let status: Value = serde_json::from_str(v["Value"].as_str().unwrap()).unwrap();
+            status["position_state"].clone()
+        };
+        let absolute = vendor == "10micron";
+        assert_eq!(
+            state(&router).await,
+            if absolute { "known" } else { "assumed" },
+            "{name}"
+        );
+        let actions = value(&router, slot, "supportedactions").await;
+        assert!(
+            actions
+                .as_array()
+                .unwrap()
+                .contains(&json!("Regain.Mount.SetHome")),
+            "{actions}"
+        );
+        assert_eq!(
+            value(&router, slot, "canfindhome").await,
+            !absolute,
+            "{name}"
+        );
+        if !absolute {
+            ok(&router, slot, "findhome", "").await;
+            assert_eq!(value(&router, slot, "athome").await, true, "{name}");
+            assert_eq!(value(&router, slot, "slewing").await, false, "{name}");
+            // only the iOptron searches with home sensors, which proves the position
+            let after = if vendor == "ioptron" {
+                "known"
+            } else {
+                "assumed"
+            };
+            assert_eq!(state(&router).await, after, "{name}");
+        }
+        let set = put(
+            &router,
+            slot,
+            "action",
+            "Action=Regain.Mount.SetHome&Parameters=",
+        )
+        .await;
+        if matches!(vendor, "ioptron" | "skywatcher") {
+            assert_eq!(set["ErrorNumber"], 0, "{name}: {set}");
+            assert_eq!(value(&router, slot, "athome").await, true, "{name}");
+            assert_eq!(state(&router).await, "assumed", "{name}");
+        } else {
+            assert_eq!(set["ErrorNumber"], 0x40C, "{name}: {set}");
+        }
+        ok(
+            &router,
+            slot,
+            "action",
+            "Action=Regain.Mount.ConfirmPosition&Parameters=",
+        )
+        .await;
+        assert_eq!(
+            state(&router).await,
+            if absolute { "known" } else { "assumed" },
+            "{name}"
+        );
+
         // Unsupported members say so; malformed requests are refused by syntax.
         assert_eq!(
             put(&router, slot, "moveaxis", "Axis=0&Rate=1").await["ErrorNumber"],

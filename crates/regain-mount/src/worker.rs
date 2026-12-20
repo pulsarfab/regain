@@ -9,14 +9,24 @@
 //! - `tracking {enabled}`
 //! - `pulse {direction: north|south|east|west, ms}`
 //! - `guide_rate {rate}` (fraction of sidereal)
-//! - `park`, `unpark`, `home`
+//! - `park`, `unpark`, `home` (slew to the home the mount knows)
+//! - `home_search` (search for home with home sensors), `set_home` (take
+//!   the present position as home, for a mount put there by hand),
+//!   `confirm_position` (accept the position after the mount's own homing
+//!   or a plate solve)
 //! - `site {latitude, longitude}`, `time {unix_seconds, utc_offset_hours}`
+//!
+//! Every driver runs inside a [`Guarded`] mount, which keeps the position
+//! state in the `--state` file and refuses motion while the position is
+//! unknown (see [`crate::guard`]).
 //!
 //! When the parent closes stdin the worker stops any slew before exiting;
 //! it leaves tracking as it was.
+use crate::guard::Guarded;
 use crate::{Equatorial, GuideDirection, Mount, Site};
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
+use std::path::PathBuf;
 use std::time::Duration;
 
 fn number(v: &Value, key: &str) -> Result<f64> {
@@ -71,6 +81,9 @@ pub fn request(mount: &mut dyn Mount, v: Value) -> Result<Value> {
         "park" => mount.park()?,
         "unpark" => mount.unpark()?,
         "home" => mount.find_home()?,
+        "home_search" => mount.search_home()?,
+        "set_home" => mount.set_home_here()?,
+        "confirm_position" => mount.confirm_position()?,
         "site" => {
             only(&v, &["latitude", "longitude"])?;
             mount.set_site(Site::new(
@@ -111,10 +124,13 @@ pub struct Args {
     pub baud: Option<u32>,
     /// `--site LAT,LON`, for mounts that do not keep a site themselves.
     pub site: Option<Site>,
+    /// `--state PATH`: where the position state and the driver's memory
+    /// are kept between sessions.
+    pub state: Option<PathBuf>,
 }
 
 /// Parses `status|serve [--port PATH] [--tcp HOST:PORT] [--baud N]
-/// [--site LAT,LON] [--simulate]`.
+/// [--site LAT,LON] [--state PATH] [--simulate]`.
 pub fn parse_args(args: &[String], usage: &str) -> Result<Args> {
     let action = args.first().map(String::as_str).unwrap_or("help");
     if !["status", "serve"].contains(&action) {
@@ -123,6 +139,7 @@ pub fn parse_args(args: &[String], usage: &str) -> Result<Args> {
     let mut address = None;
     let mut baud = None;
     let mut site = None;
+    let mut state = None;
     let mut i = 1;
     let set = |a: Address, address: &mut Option<Address>| -> Result<()> {
         ensure!(
@@ -155,6 +172,10 @@ pub fn parse_args(args: &[String], usage: &str) -> Result<Args> {
                 let (lat, lon) = v.split_once(',').context("Site must be LAT,LON")?;
                 site = Some(Site::new(lat.trim().parse()?, lon.trim().parse()?)?);
             }
+            "--state" => {
+                i += 1;
+                state = Some(PathBuf::from(args.get(i).context("Missing state file")?));
+            }
             "--baud" => {
                 i += 1;
                 baud = Some(args.get(i).context("Missing baud rate")?.parse()?);
@@ -168,11 +189,14 @@ pub fn parse_args(args: &[String], usage: &str) -> Result<Args> {
         address: address.context("Choose the mount with --port, --tcp or --simulate")?,
         baud,
         site,
+        state,
     })
 }
 
-/// Runs `status` or `serve` for an opened mount.
-pub fn run(action: &str, mut mount: Box<dyn Mount>) -> Result<()> {
+/// Runs `status` or `serve` for an opened mount, guarded with the state
+/// kept at `state`.
+pub fn run(action: &str, mount: Box<dyn Mount>, state: Option<PathBuf>) -> Result<()> {
+    let mut mount: Box<dyn Mount> = Box::new(Guarded::open(mount, state)?);
     if action == "status" {
         println!(
             "{}",
@@ -213,6 +237,9 @@ mod tests {
         );
         let a = parse_args(&args("serve --simulate --site 40.5,-75"), "u").unwrap();
         assert_eq!(a.site, Some(Site::new(40.5, -75.0).unwrap()));
+        assert_eq!(a.state, None);
+        let a = parse_args(&args("serve --port COM4 --state m.json"), "u").unwrap();
+        assert_eq!(a.state, Some(PathBuf::from("m.json")));
         assert!(parse_args(&args("serve --simulate --site 95,0"), "u").is_err());
         for bad in [
             "",
@@ -220,6 +247,7 @@ mod tests {
             "list",
             "serve --simulate --port COM1",
             "serve --port",
+            "serve --simulate --state",
             "serve --x",
         ] {
             assert!(parse_args(&args(bad), "u").is_err(), "{bad:?}");

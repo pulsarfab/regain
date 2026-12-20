@@ -237,6 +237,25 @@ impl SimMount {
         self.parked = false;
     }
 
+    /// Takes the present position as home, as a mount put at home by hand
+    /// and told so: from now on it points at the pole.
+    pub fn set_home_here(&mut self, now: Instant) {
+        self.update(now);
+        self.target = None;
+        self.tracking = false;
+        self.at_home = true;
+        self.pier_side = PierSide::East;
+        self.position = self.home_position(now);
+    }
+
+    /// Loses power and comes back: stopped, unparked, and taking wherever
+    /// it stands as home, as a mount without absolute encoders does.
+    pub fn power_cycle(&mut self, now: Instant) {
+        self.pulses.clear();
+        self.parked = false;
+        self.set_home_here(now);
+    }
+
     pub fn home(&mut self, now: Instant) -> Result<()> {
         self.update(now);
         ensure!(!self.parked, "The mount is parked");

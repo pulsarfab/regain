@@ -15,3 +15,6 @@ categories = ["science", "hardware-support"]
 [dependencies]
 anyhow = "1"
 regain-mount.workspace = true
+
+[dev-dependencies]
+tempfile = "3"

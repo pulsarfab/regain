@@ -8,10 +8,63 @@ and safety checks. These drivers add none beyond what the mount firmware enforce
 
 | Mount | Crate | Connection | Notes |
 | --- | --- | --- | --- |
-| ZWO AM3, AM5, AM5N | `regain-zwo` (`mount` feature) | USB serial, 9600 baud | Park goes to the home position with tracking off, as INDI does. The parked state is held by the driver. |
-| iOptron CEM26, GEM28, CEM40, GEM45, CEM60, CEM70, CEM120 and EC versions, HEM series | `regain-ioptron` | USB serial, 115200 baud (older mounts 9600) | Command language V3. Home is the zero position (`:MH#`). |
-| Sky-Watcher EQ6-R, HEQ5, EQ8, AZ-EQ6 (EQ mode) and family | `regain-skywatcher` | EQMOD cable or USB, 9600 baud (USB mounts 115200) | The driver converts encoder steps to sky coordinates, runs slews and times guide pulses. It needs `--site`. |
-| 10Micron GM1000HPS to GM4000HPS | `regain-10micron` | TCP port 3490, or serial | Firmware 2.14.9 or newer; older firmware is refused on connect. The mount's clock, limits and model are its own. The driver sets the site. To run beside another program that holds port 3490, connect to the second command port: `--tcp HOST:3492`. |
+| ZWO AM3, AM5, AM5N | `regain-zwo` (`mount` feature) | USB serial, 9600 baud | Park goes to the home position with tracking off, as INDI does. The parked state is held by the driver and kept between sessions. No home search. |
+| iOptron CEM26, GEM28, CEM40, GEM45, CEM60, CEM70, CEM120 and EC versions, HEM series | `regain-ioptron` | USB serial, 115200 baud (older mounts 9600) | Command language V3. Home is the zero position: `:MH#` goes there, `:SZP#` sets it, and `:MSH#` searches for it with home sensors on the models INDI lists (CEM, GEM45, HAE, HAZ, HEM). |
+| Sky-Watcher EQ6-R, HEQ5, EQ8, AZ-EQ6 (EQ mode) and family | `regain-skywatcher` | EQMOD cable or USB, 9600 baud (USB mounts 115200) | The driver converts encoder steps to sky coordinates, runs slews and times guide pulses. It needs `--site`. It tells when the controller has lost power. No home search yet (the EQ8 and AZ-EQ series have index sensors). |
+| 10Micron GM1000HPS to GM4000HPS | `regain-10micron` | TCP port 3490, or serial | Firmware 2.14.9 or newer; older firmware is refused on connect. Absolute encoders: the position is always known. The mount's clock, limits and model are its own. The driver sets the site. To run beside another program that holds port 3490, connect to the second command port: `--tcp HOST:3492`. |
+
+## Knowing where the mount is
+
+Only the 10Micron measures its position. The others count motor steps from
+where they stood when they powered on, and take that place as home. If a mount
+powers on anywhere else, after a power cut during a slew, say, every position
+it reports is wrong, and a slew goes to the wrong place: possibly into the
+pier. A capture program that resumes after a crash or a power cut must know
+which case it is in before it moves the mount.
+
+Each status therefore carries `position_state`:
+
+| `position_state` | Meaning |
+| --- | --- |
+| `known` | Measured: absolute encoders (10Micron), or a home-sensor search since power-on (iOptron) |
+| `assumed` | Counted from the power-on position, taken as home. Right if the mount was at home when it powered on. |
+| `unknown` | The mount lost its count away from home. Slews, syncs, park, going home and starting tracking are refused. Aborting, stopping tracking and guide pulses still work. |
+
+The worker keeps, in its `--state` file, the position state, whether the mount
+was last seen at home or on its way there, and what the driver itself must keep
+(the Sky-Watcher sync offset, the parked state of the Sky-Watcher and ZWO). The
+Alpaca server gives each mount slot its own file beside its slots file. When a
+worker starts:
+
+- **Sky-Watcher**: the controller says whether it has been initialized since it
+  powered on. If it has, it kept its count: tracking is taken up, a goto the
+  previous driver left running is stopped, and the sync offset comes back. If
+  not, it lost power: the position is assumed if the mount was last seen at
+  home (parked, for instance), and unknown if not. The sync offset is dropped.
+- **iOptron, ZWO**: a mount that now says it is at home, though it was last
+  seen elsewhere and not on its way home, has powered on away from home. Its
+  position is unknown.
+- Otherwise the saved state stands, so an unknown position stays unknown
+  across restarts until it is dealt with.
+
+To recover from `unknown`:
+
+- **Search for home** where the mount has home sensors (iOptron): the
+  position becomes `known`. ASCOM's FindHome does this.
+- **Set home by hand**: put the mount at its home position (counterweight
+  down, telescope at the pole), then send `set_home` (Alpaca: the
+  `Regain.Mount.SetHome` action). The position becomes `assumed`. Sky-Watcher
+  and iOptron support it.
+- **Confirm the position** after the mount's own homing (ZWO has neither of
+  the above in its protocol, but its hand controller and app can home it),
+  or after a plate solve shows the reported position is right: send
+  `confirm_position` (Alpaca: the `Regain.Mount.ConfirmPosition` action).
+  The position becomes `assumed`. Every mount supports it.
+
+What the check cannot see: a mount moved by hand while it stayed powered, or a
+power cut before the state was saved. The worker saves the state at every
+status read and every command that moves the mount, so it is at most one
+status read behind.
 
 ## Use them from NINA, ASCOM and Alpaca clients
 
@@ -40,45 +93,54 @@ What the telescope does:
 | SlewToCoordinates, SlewToTarget | Return when the mount stops, with the device lock released so AbortSlew gets through. They give up and abort after five minutes. |
 | SlewToCoordinatesAsync, SlewToTargetAsync, SyncToCoordinates, SyncToTarget, AbortSlew | Passed to the worker. A slew needs tracking on, as ASCOM requires. |
 | PulseGuide, GuideRateRightAscension/Declination | 1 to 9999 ms. Both guide rates set the mount's single rate, 0.1 to 1.0 × sidereal. |
-| Park, Unpark, FindHome | Park and FindHome wait for the mount to arrive. Motion while parked is refused with ASCOM's parked error. |
+| Park, Unpark, FindHome | Park and FindHome wait for the mount to arrive. FindHome searches with home sensors where the mount has them (iOptron), and otherwise slews to the home the mount knows. Motion while parked is refused with ASCOM's parked error. Motion while the position is unknown is refused with InvalidOperation (0x40B). |
 | SiteLatitude, SiteLongitude, SiteElevation | Saved in the slot. Latitude and longitude are also sent to mounts that take a site. |
 | UTCDate | Reads this computer's clock. Setting it sends the time to ZWO and iOptron mounts. |
 | SiderealTime, Altitude, Azimuth | Computed from this computer's clock and the slot's site |
 | EquatorialSystem, AlignmentMode | JNow, German polar |
 | MoveAxis, SetPark, SideOfPier (set), alt-az slews, tracking rates other than sidereal, refraction | Not implemented |
 
-The `Regain.Mount.Status` action returns the worker's status, identity and
-capabilities as JSON. Disconnecting the last client closes the worker. That
-stops any slew and leaves tracking as it was.
+The `Regain.Mount.Status` action returns the worker's status (with
+`position_state`), identity and capabilities as JSON. The
+`Regain.Mount.SetHome` action takes the present position as home; mounts that
+cannot answer ActionNotImplemented (0x40C). The `Regain.Mount.ConfirmPosition`
+action accepts the reported position after the mount's own homing or a plate
+solve. Disconnecting the last client
+closes the worker. That stops any slew and leaves tracking as it was.
 
 ## Worker
 
 Each mount runs in its own `regain-device` process:
 
 ```sh
-regain-device zwo mount serve --port COM4
+regain-device zwo mount serve --port COM4 --state zwo.state.json
 regain-device ioptron mount serve --port /dev/ttyUSB0 --baud 115200
 regain-device skywatcher mount serve --port COM3 --site 40.0,-75.0
 regain-device 10micron mount serve --tcp 192.168.1.50
 regain-device zwo mount status --simulate
 ```
 
-`status` prints the identity and one status reading, then exits. `serve` takes
+`--state PATH` keeps the position state between sessions (see above). Without
+it, every session starts with the position assumed. `status` prints the
+identity and one status reading, then exits. `serve` takes
 one JSON request per line on stdin and answers each with
 `{"ok":true,"result":...}` or `{"ok":false,"error":"..."}`:
 
 | Request | Result |
 | --- | --- |
 | `{"command":"identity"}` | `{"model","firmware"}` |
-| `{"command":"capabilities"}` | Which of park, unpark, home, sync, pulse_guide, set_guide_rate, set_site, set_time this mount supports |
-| `{"command":"status"}` | `position {ra_hours, dec_degrees}`, `pier_side` (ASCOM's east or west), `tracking`, `slewing`, `parked`, `at_home`, `pulse_guiding`, `guide_rate`, `fault` |
+| `{"command":"capabilities"}` | Which of park, unpark, home, home_search, set_home, sync, pulse_guide, set_guide_rate, set_site, set_time this mount supports |
+| `{"command":"status"}` | `position {ra_hours, dec_degrees}`, `position_state` (known, assumed or unknown), `pier_side` (ASCOM's east or west), `tracking`, `slewing`, `parked`, `at_home`, `pulse_guiding`, `guide_rate`, `fault` |
 | `{"command":"slew","ra_hours":5.5,"dec_degrees":22}` | Starts a slew; poll `status` for `slewing: false`. Mounts start tracking when the slew ends. |
 | `{"command":"sync","ra_hours":5.5,"dec_degrees":22}` | |
 | `{"command":"abort"}` | Stops slews and motion; sent even after a fault |
 | `{"command":"tracking","enabled":true}` | |
 | `{"command":"pulse","direction":"north","ms":500}` | 1 to 9999 ms. Sky-Watcher returns when the pulse ends; the others return as it starts. |
 | `{"command":"guide_rate","rate":0.5}` | A fraction of sidereal |
-| `{"command":"park"}`, `{"command":"unpark"}`, `{"command":"home"}` | |
+| `{"command":"park"}`, `{"command":"unpark"}`, `{"command":"home"}` | `home` slews to the home the mount knows |
+| `{"command":"home_search"}` | Searches for home with home sensors; poll `status` for `at_home`. The position becomes known. |
+| `{"command":"set_home"}` | Takes the present position as home, for a mount put there by hand. The position becomes assumed. |
+| `{"command":"confirm_position"}` | Accepts the reported position after the mount's own homing or a plate solve. An unknown position becomes assumed. |
 | `{"command":"site","latitude":40,"longitude":-75}` | Degrees, east longitude positive |
 | `{"command":"time","unix_seconds":1766102400,"utc_offset_hours":-8}` | ZWO and iOptron only |
 
@@ -103,12 +165,15 @@ driver takes the power-on position as home, with the counterweight down and the
 telescope at the pole. It computes hour angle and declination from axis angles,
 the computer's clock and the given site. Slews pick the side that keeps the
 counterweight below the RA axis: the normal side, ASCOM's pier East, for
-positive hour angles. A slew is followed by one corrective goto for the sky's
-turn, then RA tracking at the sidereal rate. Guide pulses change the RA rate by
+positive hour angles. When a slew arrives, RA starts tracking at the
+sidereal rate, and the pointing is checked at the next poll; a slew more than
+an arcsecond off is corrected with a short goto, waited for so that tracking
+starts as it ends. Guide pulses change the RA rate by
 the guide rate, or run the Dec axis at it, for the pulse's length. Sync is an
-offset in the driver. Park returns to the power-on position. Both are lost when
-the worker exits. The southern hemisphere mirrors the tracking direction and
-the declination.
+offset in the driver. Park returns to the power-on position. Both are kept in
+the worker's state file; the offset is dropped when the controller has lost
+power. Setting home writes the power-on count back into both axes. The
+southern hemisphere mirrors the tracking direction and the declination.
 
 ## Sources
 

@@ -3,6 +3,7 @@
 //! motion, and the controller's refusals.
 use crate::protocol::{Motor, ZERO, check, hex24, parse24};
 use anyhow::{Result, bail};
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 #[derive(Debug, Clone)]
@@ -51,6 +52,19 @@ pub fn new() -> Simulation {
 }
 
 impl Simulation {
+    /// Loses power and comes back: the axes stop, both counts start again
+    /// at the power-on value wherever the mount stands, and the
+    /// controller waits to be initialized.
+    pub fn power_cycle(&mut self) {
+        for a in &mut self.axes {
+            a.position = f64::from(ZERO);
+            a.running = false;
+            a.tracking_mode = false;
+            a.remaining = 0.0;
+        }
+        self.initialized = false;
+    }
+
     fn update(&mut self, now: Instant) {
         let dt = now.saturating_duration_since(self.last).as_secs_f64();
         self.last = now;
@@ -77,6 +91,17 @@ impl Simulation {
                 }
             }
         }
+    }
+}
+
+/// One simulated controller for drivers that connect to it in turn, as a
+/// real controller outlives a crashed driver.
+#[derive(Clone)]
+pub struct Shared(pub Arc<Mutex<Simulation>>);
+
+impl Motor for Shared {
+    fn talk(&mut self, command: char, axis: u8, data: &str) -> Result<String> {
+        self.0.lock().unwrap().talk(command, axis, data)
     }
 }
 
@@ -136,6 +161,13 @@ impl Motor for Simulation {
             }
             'M' => {
                 parse24(data)?;
+                String::new()
+            }
+            'E' => {
+                if a.running {
+                    return refuse("2");
+                }
+                a.position = f64::from(parse24(data)?);
                 String::new()
             }
             'I' => {

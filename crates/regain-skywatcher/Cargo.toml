@@ -16,3 +16,7 @@ categories = ["science", "hardware-support"]
 anyhow = "1"
 regain-mount.workspace = true
 regain-transport.workspace = true
+serde_json = "1"
+
+[dev-dependencies]
+tempfile = "3"

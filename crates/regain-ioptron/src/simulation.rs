@@ -3,6 +3,7 @@ use anyhow::{Result, bail, ensure};
 use regain_mount::lx200::{Exchange, Reply, check_command};
 use regain_mount::sim::SimMount;
 use regain_mount::{Equatorial, GuideDirection, PierSide, Site};
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 pub struct Simulation {
@@ -105,6 +106,12 @@ impl Simulation {
                 "1".into()
             }
             "MH" => flag(m.home(now)),
+            // the simulation's home sensors are where it already thinks home is
+            "MSH" => flag(m.home(now)),
+            "SZP" => {
+                m.set_home_here(now);
+                "1".into()
+            }
             "SDS0" | "SDS1" => "1".into(),
             _ if body.starts_with("SRA") => {
                 self.target.0 = Some(number(&body[3..])? / 360_000.0 / 15.0);
@@ -143,6 +150,20 @@ impl Simulation {
             _ if body.starts_with("SG") || body.starts_with("SUT") => "1".into(),
             _ => bail!("Unknown command :{body}#"),
         })
+    }
+}
+
+/// One simulated mount for drivers that connect to it in turn, as a real
+/// mount outlives a crashed driver.
+#[derive(Clone)]
+pub struct Shared(pub Arc<Mutex<Simulation>>);
+
+impl Exchange for Shared {
+    fn exchange(&mut self, command: &str, reply: Reply) -> Result<String> {
+        self.0.lock().unwrap().exchange(command, reply)
+    }
+    fn read_hash(&mut self) -> Result<String> {
+        self.0.lock().unwrap().read_hash()
     }
 }
 

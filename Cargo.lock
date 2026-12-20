@@ -1218,6 +1218,7 @@ version = "0.6.2"
 dependencies = [
  "anyhow",
  "regain-mount",
+ "tempfile",
 ]
 
 [[package]]
@@ -1229,6 +1230,7 @@ dependencies = [
  "regain-worker",
  "serde",
  "serde_json",
+ "tempfile",
 ]
 
 [[package]]
@@ -1262,6 +1264,8 @@ dependencies = [
  "anyhow",
  "regain-mount",
  "regain-transport",
+ "serde_json",
+ "tempfile",
 ]
 
 [[package]]

@@ -155,6 +155,13 @@ impl Mounts {
     pub fn all(&self) -> Vec<MountSlot> {
         self.values.lock().unwrap().clone()
     }
+    /// Where a slot's worker keeps the mount's position state and its
+    /// driver's memory between sessions: beside the slots file.
+    pub fn state_path(&self, slot: &MountSlot) -> Option<PathBuf> {
+        self.path
+            .as_ref()
+            .map(|p| p.with_extension(format!("{}.state.json", slot.unique_id)))
+    }
     pub fn get(&self, number: usize) -> Option<MountSlot> {
         self.values
             .lock()
@@ -267,6 +274,10 @@ pub struct Telescope {
     state: Mutex<State>,
 }
 
+/// Refused motion while the worker reports the position unknown; the
+/// worker's guard words it the same way.
+const UNKNOWN_POSITION: &str = "The mount's position is unknown: it lost its count away from home. Search for home, or put the mount at its home position by hand and set home (action Regain.Mount.SetHome), or confirm it after the mount's own homing or a plate solve (action Regain.Mount.ConfirmPosition)";
+
 /// What a request left to do once the device lock is released.
 enum After {
     Nothing,
@@ -322,9 +333,15 @@ impl Telescope {
     pub async fn connected(&self) -> bool {
         !self.state.lock().await.clients.is_empty()
     }
-    fn command(&self, slot: &MountSlot) -> Result<Command> {
+    fn command(&self, slot: &MountSlot, state: Option<PathBuf>) -> Result<Command> {
         let mut c = Command::new(&self.executable);
         c.args([slot.vendor.worker(), "mount", "serve"]);
+        // a simulated mount starts at home every time: its state would mislead
+        if !self.simulate
+            && let Some(state) = state
+        {
+            c.arg("--state").arg(state);
+        }
         if self.simulate {
             c.arg("--simulate");
         } else if let Some(port) = &slot.port {
@@ -357,7 +374,14 @@ impl Telescope {
         c.creation_flags(0x08000000);
         Ok(c)
     }
-    async fn connect(&self, s: &mut State, slot: &MountSlot, client: u32, on: bool) -> Result<()> {
+    async fn connect(
+        &self,
+        s: &mut State,
+        slot: &MountSlot,
+        state: Option<PathBuf>,
+        client: u32,
+        on: bool,
+    ) -> Result<()> {
         if !on {
             s.clients.remove(&client);
             if s.clients.is_empty()
@@ -373,7 +397,7 @@ impl Telescope {
             s.clients.insert(client);
             return Ok(());
         }
-        let child = self.command(slot)?.spawn()?;
+        let child = self.command(slot, state)?.spawn()?;
         let mut worker = Worker::new(child)?;
         let opened: Result<(Value, Value)> = async {
             let identity = worker.request(json!({"command":"identity"})).await?;
@@ -503,7 +527,8 @@ impl Telescope {
         let done = |v: Value| Ok((v, After::Nothing));
         if member == "connected" {
             if put {
-                self.connect(&mut s, &slot, client, p.boolean("Connected")?)
+                let state = mounts.state_path(&slot);
+                self.connect(&mut s, &slot, state, client, p.boolean("Connected")?)
                     .await?;
                 return done(Value::Null);
             }
@@ -528,7 +553,13 @@ impl Telescope {
                 }
                 "driverversion" => return done(json!(env!("CARGO_PKG_VERSION"))),
                 "interfaceversion" => return done(json!(3)),
-                "supportedactions" => return done(json!(["Regain.Mount.Status"])),
+                "supportedactions" => {
+                    return done(json!([
+                        "Regain.Mount.Status",
+                        "Regain.Mount.SetHome",
+                        "Regain.Mount.ConfirmPosition"
+                    ]));
+                }
                 // Static properties that ASCOM allows before connection.
                 "alignmentmode" => return done(json!(2)), // German polar
                 "equatorialsystem" => return done(json!(1)), // JNow, as LX200 mounts report
@@ -660,7 +691,10 @@ impl Telescope {
             let session = s.session.as_ref().unwrap();
             let flag = |k| Ok((json!(caps(session, k)), After::Nothing));
             match member {
-                "canfindhome" => return flag("home"),
+                "canfindhome" => {
+                    let find = caps(session, "home") || caps(session, "home_search");
+                    return done(json!(find));
+                }
                 "canpark" => return flag("park"),
                 "canunpark" => return flag("unpark"),
                 "cansync" => return flag("sync"),
@@ -741,6 +775,22 @@ impl Telescope {
             ensure!(can(k), unsupported(member));
             Ok(())
         };
+        // The worker refuses these too; refused here they carry ASCOM's
+        // invalid-operation error rather than a driver error.
+        if status["position_state"] == "unknown" {
+            let moves = matches!(
+                member,
+                "slewtocoordinates"
+                    | "slewtocoordinatesasync"
+                    | "slewtotarget"
+                    | "slewtotargetasync"
+                    | "synctocoordinates"
+                    | "synctotarget"
+                    | "park"
+            ) || (member == "findhome" && !can("home_search"))
+                || (member == "tracking" && p.boolean("Tracking")?);
+            ensure!(!moves, error(0x40B, UNKNOWN_POSITION));
+        }
         let (request, after) = match member {
             "abortslew" => (json!({"command":"abort"}), After::Nothing),
             "tracking" => (
@@ -816,9 +866,16 @@ impl Telescope {
                 }
                 (json!({"command":"unpark"}), After::Nothing)
             }
+            // ASCOM's FindHome locates home: with home sensors, a search,
+            // which re-establishes the position; otherwise a slew to the
+            // home the mount already knows
             "findhome" => {
-                need("home")?;
-                (json!({"command":"home"}), After::Wait("home"))
+                if can("home_search") {
+                    (json!({"command":"home_search"}), After::Wait("home"))
+                } else {
+                    need("home")?;
+                    (json!({"command":"home"}), After::Wait("home"))
+                }
             }
             "sitelatitude" | "sitelongitude" | "siteelevation" => {
                 let mut next = slot.clone();
@@ -858,6 +915,18 @@ impl Telescope {
             }
             "action" => {
                 let name = p.string("Action")?;
+                if name.eq_ignore_ascii_case("Regain.Mount.SetHome") {
+                    ensure!(
+                        can("set_home"),
+                        error(0x40C, "This mount cannot take its position as home")
+                    );
+                    Self::send(&mut s, json!({"command":"set_home"})).await?;
+                    return done(json!(""));
+                }
+                if name.eq_ignore_ascii_case("Regain.Mount.ConfirmPosition") {
+                    Self::send(&mut s, json!({"command":"confirm_position"})).await?;
+                    return done(json!(""));
+                }
                 ensure!(
                     name.eq_ignore_ascii_case("Regain.Mount.Status"),
                     error(0x40C, "Unsupported telescope action")
@@ -938,6 +1007,13 @@ mod tests {
         assert_eq!(got.vendor, Vendor::Skywatcher);
         assert_eq!(got.port.as_deref(), Some("COM5"));
         assert_eq!(got.unique_id, mounts.get(1).unwrap().unique_id);
+        let state = reopened.state_path(&got).unwrap();
+        assert_eq!(state.parent(), Some(dir.path()));
+        assert_eq!(
+            state.file_name().unwrap().to_str().unwrap(),
+            format!("cameras.mounts.{}.state.json", got.unique_id)
+        );
+        assert_eq!(Mounts::new(None).unwrap().state_path(&got), None);
         let mut bad = got.clone();
         bad.tcp = Some("10.0.0.2:3490".into());
         assert!(reopened.update(bad).is_err());

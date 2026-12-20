@@ -7,10 +7,14 @@
 //! partial command". The connection switches the mount to ultra precision
 //! (`:U2#`). The mount keeps its own clock and site (from GPS or the
 //! hand pad); this driver sets the site but not the time.
+//!
+//! The HPS mounts have absolute encoders on both axes, so their position
+//! is always known, whatever happened to the power or the driver.
 use anyhow::{Context, Result, bail, ensure};
 use regain_mount::lx200::{Exchange, Reply, Session, commands};
 use regain_mount::{
-    Capabilities, Equatorial, GuideDirection, Identity, Mount, PierSide, Site, Status,
+    Capabilities, Equatorial, GuideDirection, Identity, Mount, PierSide, PositionState, Site,
+    Status,
 };
 use std::time::{Duration, Instant};
 
@@ -199,6 +203,8 @@ impl<E: Exchange> Mount for GmMount<E> {
             park: true,
             unpark: true,
             home: false,
+            home_search: false,
+            set_home: false,
             sync: true,
             pulse_guide: true,
             set_guide_rate: false,
@@ -216,6 +222,7 @@ impl<E: Exchange> Mount for GmMount<E> {
             .or(info.gstat.problem().map(str::to_owned));
         Ok(Status {
             position: info.position,
+            position_state: PositionState::Known,
             pier_side: info.pier_side,
             tracking: matches!(
                 info.gstat,
@@ -341,6 +348,11 @@ mod tests {
     fn slews_guides_syncs_and_parks() {
         let mut m = GmMount::new(simulation::new()).unwrap();
         assert_eq!(m.identity().model, "10micron GM1000HPS");
+        assert_eq!(
+            m.status().unwrap().position_state,
+            PositionState::Known,
+            "absolute encoders"
+        );
         assert!(m.exchange_mut().log.contains(&"#:U2#".to_string()));
         let ra = (m.exchange_mut().mount.lst(Instant::now()) + 2.0).rem_euclid(24.0);
         let target = Equatorial::new(ra, -5.25).unwrap();

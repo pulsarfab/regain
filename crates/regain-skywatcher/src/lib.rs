@@ -16,9 +16,10 @@
 //! pulse.
 use anyhow::{Context, Result, bail, ensure};
 use regain_mount::{
-    Capabilities, Equatorial, GuideDirection, Identity, Mount, PierSide, Site, Status,
-    check_guide_rate, check_pulse, local_sidereal_time, sim::SIDEREAL_ARCSEC_PER_SECOND,
+    Capabilities, Equatorial, GuideDirection, Identity, Mount, PierSide, PositionState, Site,
+    Status, check_guide_rate, check_pulse, local_sidereal_time, sim::SIDEREAL_ARCSEC_PER_SECOND,
 };
+use serde_json::{Value, json};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub mod protocol;
@@ -126,11 +127,21 @@ pub struct SkyWatcher<M: Motor> {
     tracking: bool,
     parked: bool,
     pulse_until: Option<Instant>,
+    /// The controller had not been initialized when this session opened:
+    /// it powered on since the last session, and counts from where it
+    /// stood then.
+    power_cycled: bool,
 }
 
 impl<M: Motor> SkyWatcher<M> {
     /// Identifies the controller, reads its gearing and initializes both
     /// axes (which moves nothing).
+    ///
+    /// A controller already initialized has kept its count since an earlier
+    /// session: its tracking is taken up, and a goto the earlier driver left
+    /// running is stopped, since this session knows nothing of its target.
+    /// One not yet initialized has powered on since, and counts from where
+    /// it stood then as home ([`Mount::power_cycled`]).
     pub fn new(motor: M, site: Site) -> Result<Self> {
         let mut m = Self {
             motor,
@@ -148,6 +159,7 @@ impl<M: Motor> SkyWatcher<M> {
             tracking: false,
             parked: false,
             pulse_until: None,
+            power_cycled: true,
         };
         let version = m.cmd('e', RA, "")?;
         ensure!(
@@ -174,9 +186,28 @@ impl<M: Motor> SkyWatcher<M> {
         }
         m.timer = parse24(&m.cmd('b', RA, "")?)?;
         ensure!(m.timer > 0, "Invalid timer frequency");
+        let before = [
+            parse_status(&m.cmd('f', RA, "")?)?,
+            parse_status(&m.cmd('f', DEC, "")?)?,
+        ];
+        m.power_cycled = !before.iter().all(|s| s.initialized);
         m.cmd('F', RA, "")?;
         m.cmd('F', DEC, "")?;
+        if !m.power_cycled {
+            for (axis, s) in [RA, DEC].into_iter().zip(before) {
+                if s.running && !s.tracking_mode {
+                    m.stop_axis(axis, false)?;
+                }
+            }
+            let ra = before[0];
+            m.tracking = ra.running && ra.tracking_mode;
+        }
         Ok(m)
+    }
+
+    /// The motor underneath, given back, for simulators in tests.
+    pub fn into_motor(self) -> M {
+        self.motor
     }
 
     pub fn fault(&self) -> Option<&str> {
@@ -403,6 +434,9 @@ impl<M: Motor> Mount for SkyWatcher<M> {
             park: true,
             unpark: true,
             home: true,
+            // the EQ8, AZ-EQ6 and AZ-EQ5 have home index sensors, not yet used
+            home_search: false,
+            set_home: true,
             sync: true,
             pulse_guide: true,
             set_guide_rate: true,
@@ -417,6 +451,7 @@ impl<M: Motor> Mount for SkyWatcher<M> {
         let at_home = self.slew.is_none() && axes.ra.abs() < 0.01 && axes.dec.abs() < 0.01;
         Ok(Status {
             position,
+            position_state: PositionState::Assumed,
             pier_side: Some(side),
             tracking: self.tracking,
             slewing: self.slew.is_some(),
@@ -537,6 +572,41 @@ impl<M: Motor> Mount for SkyWatcher<M> {
         self.refuse_when_slewing()?;
         self.site = site;
         Ok(())
+    }
+
+    /// Sets both axes' counts to the power-on value, which is home, and
+    /// clears the sync offset, which was measured from the old count.
+    fn set_home_here(&mut self) -> Result<()> {
+        self.refuse_when_slewing()?;
+        self.stop_axis(RA, false)?;
+        self.stop_axis(DEC, false)?;
+        self.tracking = false;
+        self.cmd('E', RA, &hex24(ZERO))?;
+        self.cmd('E', DEC, &hex24(ZERO))?;
+        self.offset = (0.0, 0.0);
+        Ok(())
+    }
+
+    fn power_cycled(&self) -> Option<bool> {
+        Some(self.power_cycled)
+    }
+
+    fn memory(&self) -> Value {
+        json!({"offset": [self.offset.0, self.offset.1], "parked": self.parked})
+    }
+
+    /// The parked state always comes back: park is home, where a
+    /// power-on count starts. The sync offset comes back only when the
+    /// controller kept its count.
+    fn restore(&mut self, memory: &Value) {
+        self.parked = memory["parked"] == true;
+        let ra = memory["offset"][0].as_f64().filter(|v| v.abs() < 1.0);
+        let dec = memory["offset"][1].as_f64().filter(|v| v.abs() < 15.0);
+        if !self.power_cycled
+            && let (Some(ra), Some(dec)) = (ra, dec)
+        {
+            self.offset = (ra, dec);
+        }
     }
 }
 
@@ -690,6 +760,159 @@ mod tests {
         assert!(s.at_home && !s.parked && !s.tracking);
         m.abort().unwrap();
         assert!(m.fault().is_none());
+    }
+
+    fn away(m: &mut SkyWatcher<impl Motor>) -> Status {
+        let ra = (m.lst() + 2.0).rem_euclid(24.0);
+        m.slew(Equatorial::new(ra, 35.0).unwrap()).unwrap();
+        let end = Instant::now() + Duration::from_secs(10);
+        loop {
+            let s = m.status().unwrap();
+            if !s.slewing {
+                return s;
+            }
+            assert!(Instant::now() < end, "slew did not end: {s:?}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[test]
+    fn a_new_session_keeps_the_count_the_offset_and_tracking() {
+        let mut m = mount(Site::new(40.0, -75.0).unwrap());
+        assert_eq!(m.power_cycled(), Some(true), "a fresh controller");
+        let s = away(&mut m);
+        let synced = Equatorial::new(
+            (s.position.ra_hours + 0.01).rem_euclid(24.0),
+            s.position.dec_degrees + 0.2,
+        )
+        .unwrap();
+        m.sync(synced).unwrap();
+        let memory = m.memory();
+
+        let mut m = SkyWatcher::new(m.into_motor(), Site::new(40.0, -75.0).unwrap()).unwrap();
+        assert_eq!(m.power_cycled(), Some(false));
+        m.restore(&memory);
+        let s = m.status().unwrap();
+        assert!(s.tracking && !s.at_home, "{s:?}");
+        assert!(
+            arcsec(s.position.dec_degrees, synced.dec_degrees) < 1.0,
+            "{s:?}"
+        );
+        assert!(
+            arcsec(s.position.ra_hours * 15.0, synced.ra_hours * 15.0) < 2.0,
+            "{s:?}"
+        );
+    }
+
+    #[test]
+    fn a_power_cycle_starts_the_count_again_and_drops_the_offset() {
+        let mut m = mount(Site::new(40.0, -75.0).unwrap());
+        let s = away(&mut m);
+        m.sync(s.position).unwrap();
+        m.park().unwrap();
+        let memory = json!({"offset": [0.01, 0.2], "parked": false});
+        let mut sim = m.into_motor();
+        sim.power_cycle();
+        let mut m = SkyWatcher::new(sim, Site::new(40.0, -75.0).unwrap()).unwrap();
+        assert_eq!(m.power_cycled(), Some(true));
+        m.restore(&memory);
+        assert_eq!(m.offset, (0.0, 0.0));
+        let s = m.status().unwrap();
+        assert!(s.at_home && !s.tracking, "{s:?}");
+        m.restore(&json!({"parked": true}));
+        assert!(m.status().unwrap().parked);
+    }
+
+    #[test]
+    fn a_new_session_stops_a_goto_left_running() {
+        let mut m = mount(Site::new(40.0, -75.0).unwrap());
+        let ra = (m.lst() + 6.0).rem_euclid(24.0);
+        m.slew(Equatorial::new(ra, 60.0).unwrap()).unwrap();
+        std::thread::sleep(Duration::from_millis(200));
+        let mut m = SkyWatcher::new(m.into_motor(), Site::new(40.0, -75.0).unwrap()).unwrap();
+        for axis in [RA, DEC] {
+            let s = parse_status(&m.motor_mut().talk('f', axis, "").unwrap()).unwrap();
+            assert!(!s.running, "axis {axis} still running");
+        }
+        let s = m.status().unwrap();
+        assert!(!s.slewing && !s.tracking && !s.at_home, "{s:?}");
+    }
+
+    #[test]
+    fn set_home_here_starts_the_count_at_home() {
+        let mut m = mount(Site::new(40.0, -75.0).unwrap());
+        let s = away(&mut m);
+        m.sync(s.position).unwrap();
+        m.set_home_here().unwrap();
+        let s = m.status().unwrap();
+        assert!(s.at_home && !s.tracking, "{s:?}");
+        assert!(arcsec(s.position.dec_degrees, 90.0) < 1.0, "{s:?}");
+        assert_eq!(m.offset, (0.0, 0.0));
+    }
+
+    #[test]
+    fn the_worker_guard_sees_a_power_cut_away_from_home() {
+        use regain_mount::guard::Guarded;
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("skywatcher.state.json");
+        let site = Site::new(40.0, -75.0).unwrap();
+        let sim = simulation::Shared(std::sync::Arc::new(
+            std::sync::Mutex::new(simulation::new()),
+        ));
+        let open = || {
+            let m = SkyWatcher::new(sim.clone(), site).unwrap();
+            Guarded::open(Box::new(m), Some(state.clone())).unwrap()
+        };
+        let target = |g: &mut Guarded| {
+            let lst = local_sidereal_time(unix_now(), site.longitude);
+            g.slew(Equatorial::new((lst + 2.0).rem_euclid(24.0), 35.0).unwrap())
+        };
+        let settle = |g: &mut Guarded| {
+            let end = Instant::now() + Duration::from_secs(10);
+            loop {
+                let s = g.status().unwrap();
+                if !s.slewing {
+                    return s;
+                }
+                assert!(Instant::now() < end, "slew did not end: {s:?}");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+
+        // first night: starts at home, slews away, the driver crashes
+        let mut g = open();
+        target(&mut g).unwrap();
+        assert_eq!(settle(&mut g).position_state, PositionState::Assumed);
+        drop(g);
+        let mut g = open();
+        assert_eq!(g.status().unwrap().position_state, PositionState::Assumed);
+        assert!(g.status().unwrap().tracking, "tracking was taken up");
+
+        // the power goes while it points away from home
+        drop(g);
+        sim.0.lock().unwrap().power_cycle();
+        let mut g = open();
+        let s = g.status().unwrap();
+        assert!(s.at_home, "the count restarted at home: {s:?}");
+        assert_eq!(s.position_state, PositionState::Unknown);
+        let e = target(&mut g).unwrap_err().to_string();
+        assert!(e.contains("position is unknown"), "{e}");
+
+        // put at home by hand and told so
+        g.set_home_here().unwrap();
+        assert_eq!(g.status().unwrap().position_state, PositionState::Assumed);
+        target(&mut g).unwrap();
+        settle(&mut g);
+
+        // parked at home, then a power cycle, is fine
+        g.park().unwrap();
+        assert!(settle(&mut g).parked);
+        drop(g);
+        sim.0.lock().unwrap().power_cycle();
+        let mut g = open();
+        let s = g.status().unwrap();
+        assert!(s.parked && s.at_home, "{s:?}");
+        assert_eq!(s.position_state, PositionState::Assumed);
     }
 
     #[test]

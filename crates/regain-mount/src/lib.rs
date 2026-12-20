@@ -19,6 +19,7 @@ use anyhow::{Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 
 pub mod angle;
+pub mod guard;
 pub mod link;
 pub mod lx200;
 pub mod lx200sim;
@@ -115,10 +116,40 @@ impl GuideDirection {
     }
 }
 
+/// How far a mount's reported position can be trusted.
+///
+/// Most mounts count motor steps from where they were when they powered
+/// on, and take that place as home. If the mount powers on anywhere else
+/// (power lost during a slew, a mount moved by hand), every position it
+/// reports afterwards is wrong, and slews go to the wrong place.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PositionState {
+    /// Measured: the mount has absolute encoders, or found home with its
+    /// home sensors since it powered on.
+    Known,
+    /// Counted from where the mount was when it powered on, taken to be
+    /// home. Right if the mount was at home then.
+    #[default]
+    Assumed,
+    /// The mount lost its count away from home. Motion is refused until
+    /// it searches for home, or is put at home by hand and told so.
+    Unknown,
+}
+
 /// What a mount reports.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Status {
     pub position: Equatorial,
+    /// How far `position` can be trusted. Drivers report [`Known`] for
+    /// absolute encoders and [`Assumed`] otherwise; the worker's
+    /// [`guard`] lowers it to [`Unknown`] when the mount lost its count,
+    /// and raises it to [`Known`] after a home search.
+    ///
+    /// [`Known`]: PositionState::Known
+    /// [`Assumed`]: PositionState::Assumed
+    /// [`Unknown`]: PositionState::Unknown
+    pub position_state: PositionState,
     pub pier_side: Option<PierSide>,
     pub tracking: bool,
     pub slewing: bool,
@@ -137,7 +168,14 @@ pub struct Status {
 pub struct Capabilities {
     pub park: bool,
     pub unpark: bool,
+    /// Slews to the home position the mount already knows.
     pub home: bool,
+    /// Searches for home with home sensors, which re-establishes the
+    /// mount's position.
+    pub home_search: bool,
+    /// Takes the mount's present position as home, for a mount put at
+    /// home by hand.
+    pub set_home: bool,
     pub sync: bool,
     pub pulse_guide: bool,
     pub set_guide_rate: bool,
@@ -182,9 +220,41 @@ pub trait Mount: Send {
     fn unpark(&mut self) -> Result<()> {
         bail!("This mount cannot unpark")
     }
+    /// Slews to the home position the mount already knows.
     fn find_home(&mut self) -> Result<()> {
         bail!("This mount cannot find home")
     }
+    /// Searches for home with the mount's home sensors, which sets its
+    /// position. Poll [`Mount::status`] until it is at home.
+    fn search_home(&mut self) -> Result<()> {
+        bail!("This mount has no home sensors to search with")
+    }
+    /// Takes the present position as home: for a mount that has been put
+    /// at its home position by hand (counterweight down, pointing at the
+    /// pole).
+    fn set_home_here(&mut self) -> Result<()> {
+        bail!("This mount cannot take its position as home")
+    }
+    /// Accepts the mount's present position as right, after its own homing
+    /// (a hand controller or vendor app) or a plate solve showed it so.
+    /// Only the worker's [`guard`] keeps a position state to clear.
+    fn confirm_position(&mut self) -> Result<()> {
+        bail!("Only the mount worker keeps a position state to confirm")
+    }
+    /// Whether the controller lost power, and with it its count, since it
+    /// was last connected, for drivers that can tell. `None` leaves it to
+    /// the [`guard`]'s check.
+    fn power_cycled(&self) -> Option<bool> {
+        None
+    }
+    /// What the driver keeps from one session to the next (a sync offset,
+    /// a parked state the mount does not report), saved by the worker.
+    fn memory(&self) -> serde_json::Value {
+        serde_json::Value::Null
+    }
+    /// Takes back what [`Mount::memory`] returned in an earlier session,
+    /// once, right after connecting.
+    fn restore(&mut self, _memory: &serde_json::Value) {}
     fn set_site(&mut self, _site: Site) -> Result<()> {
         bail!("This mount does not take a site")
     }

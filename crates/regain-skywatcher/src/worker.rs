@@ -4,7 +4,7 @@ use anyhow::Result;
 use regain_mount::link;
 use regain_mount::worker::{self, Address};
 
-const USAGE: &str = "regain-device skywatcher mount status|serve --site LAT,LON (--port PATH [--baud 9600] | --tcp HOST:PORT | --simulate)";
+const USAGE: &str = "regain-device skywatcher mount status|serve --site LAT,LON (--port PATH [--baud 9600] | --tcp HOST:PORT | --simulate) [--state PATH]";
 
 pub fn run(args: Vec<String>) -> Result<()> {
     let args = worker::parse_args(&args, USAGE)?;
@@ -18,5 +18,5 @@ pub fn run(args: Vec<String>) -> Result<()> {
         )?),
         Address::Tcp(address) => Box::new(SkyWatcher::new(Wire::new(link::tcp(address)?), site)?),
     };
-    worker::run(&args.action, mount)
+    worker::run(&args.action, mount, args.state)
 }

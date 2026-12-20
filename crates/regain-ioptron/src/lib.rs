@@ -4,12 +4,18 @@
 //!
 //! Written from the protocol as INDI's `ioptronv3` driver uses it, read
 //! for behaviour only. Positions are centi-arcseconds; RA is sent in
-//! degrees of arc. Home is the mount's zero position (`:MH#`).
+//! degrees of arc.
+//!
+//! Home is the mount's zero position: `:MH#` slews to it, `:SZP#` takes
+//! the present position as zero, and `:MSH#` searches for it with the home
+//! sensors of the models that have them, which re-establishes the
+//! position after the mount lost it. INDI offers the search on the CEM,
+//! GEM45, HAE, HAZ and HEM models; a mount without sensors refuses it.
 use anyhow::{Context, Result, bail, ensure};
 use regain_mount::lx200::{Exchange, Reply, Session};
 use regain_mount::{
-    Capabilities, Equatorial, GuideDirection, Identity, Mount, PierSide, Site, Status,
-    check_guide_rate, check_pulse,
+    Capabilities, Equatorial, GuideDirection, Identity, Mount, PierSide, PositionState, Site,
+    Status, check_guide_rate, check_pulse,
 };
 use std::time::{Duration, Instant};
 
@@ -48,6 +54,14 @@ pub fn model_name(code: &str) -> Option<&'static str> {
         "0047" => "HEM44A-EC",
         _ => return None,
     })
+}
+
+/// Whether a model has home sensors to search with, as INDI's `ioptronv3`
+/// decides it.
+pub fn has_home_sensors(model: &str) -> bool {
+    ["CEM", "GEM45", "HAE", "HAZ", "HEM"]
+        .iter()
+        .any(|m| model.contains(m))
 }
 
 /// `:GLS#`'s system status digit.
@@ -124,6 +138,7 @@ pub fn parse_system(reply: &str) -> Result<System> {
 pub struct IoptronMount<E: Exchange> {
     session: Session<E>,
     identity: Identity,
+    home_sensors: bool,
     pulse_until: Option<Instant>,
 }
 
@@ -148,6 +163,7 @@ impl<E: Exchange> IoptronMount<E> {
                 model: format!("iOptron {model}"),
                 firmware,
             },
+            home_sensors: has_home_sensors(model),
             pulse_until: None,
         };
         mount.status()?;
@@ -195,6 +211,8 @@ impl<E: Exchange> Mount for IoptronMount<E> {
             park: true,
             unpark: true,
             home: true,
+            home_search: self.home_sensors,
+            set_home: true,
             sync: true,
             pulse_guide: true,
             set_guide_rate: true,
@@ -215,6 +233,7 @@ impl<E: Exchange> Mount for IoptronMount<E> {
             .map(|r| r as f64 / 100.0);
         Ok(Status {
             position,
+            position_state: PositionState::Assumed,
             pier_side,
             tracking: matches!(
                 system,
@@ -291,6 +310,23 @@ impl<E: Exchange> Mount for IoptronMount<E> {
         self.session.ack(":MH#", "1")
     }
 
+    fn search_home(&mut self) -> Result<()> {
+        ensure!(
+            self.home_sensors,
+            "The {} has no home sensors to search with",
+            self.identity.model
+        );
+        self.movable()?;
+        let r = self.session.send(":MSH#", Reply::Byte)?;
+        ensure!(r == "1", "The mount refused the home search");
+        Ok(())
+    }
+
+    fn set_home_here(&mut self) -> Result<()> {
+        self.movable()?;
+        self.session.ack(":SZP#", "1")
+    }
+
     fn set_site(&mut self, site: Site) -> Result<()> {
         let lon = (site.longitude.abs() * 360_000.0).round() as u64;
         let lat = (site.latitude.abs() * 360_000.0).round() as u64;
@@ -327,6 +363,81 @@ mod tests {
             assert!(Instant::now() < end, "timed out: {s:?}");
             std::thread::sleep(Duration::from_millis(20));
         }
+    }
+
+    #[test]
+    fn home_sensor_models() {
+        for m in ["CEM40", "CEM70-EC", "CEM120-EC2", "GEM45", "HEM44A"] {
+            assert!(has_home_sensors(m), "{m}");
+        }
+        assert!(!has_home_sensors("GEM28"));
+        let m = IoptronMount::new(simulation::new()).unwrap();
+        let c = m.capabilities();
+        assert!(c.home_search && c.set_home && c.home);
+    }
+
+    #[test]
+    fn a_power_cut_away_from_home_is_recovered_by_a_home_search() {
+        use regain_mount::guard::Guarded;
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("ioptron.state.json");
+        let sim = simulation::Shared(std::sync::Arc::new(
+            std::sync::Mutex::new(simulation::new()),
+        ));
+        let open = || {
+            let m = IoptronMount::new(sim.clone()).unwrap();
+            Guarded::open(Box::new(m), Some(state.clone())).unwrap()
+        };
+        let until = |g: &mut Guarded, f: &dyn Fn(&Status) -> bool| {
+            let end = Instant::now() + Duration::from_secs(10);
+            loop {
+                let s = g.status().unwrap();
+                if f(&s) {
+                    return s;
+                }
+                assert!(Instant::now() < end, "timed out: {s:?}");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+        let target = Equatorial::new(8.0, 30.0).unwrap();
+
+        let mut g = open();
+        g.set_tracking(true).unwrap();
+        g.slew(target).unwrap();
+        until(&mut g, &|s| !s.slewing && !s.at_home);
+        drop(g);
+
+        // a restart with the power on keeps the position
+        let mut g = open();
+        assert_eq!(g.status().unwrap().position_state, PositionState::Assumed);
+        drop(g);
+
+        // the power goes; the mount comes back calling where it stands zero
+        sim.0.lock().unwrap().mount.power_cycle(Instant::now());
+        let mut g = open();
+        let s = g.status().unwrap();
+        assert!(s.at_home, "{s:?}");
+        assert_eq!(s.position_state, PositionState::Unknown);
+        assert!(g.slew(target).is_err());
+        assert!(g.set_tracking(true).is_err());
+
+        g.search_home().unwrap();
+        {
+            let log = &sim.0.lock().unwrap().log;
+            assert!(log.iter().any(|c| c == ":MSH#"), "{log:?}");
+        }
+        let s = until(&mut g, &|s| !s.slewing && s.at_home);
+        assert_eq!(s.position_state, PositionState::Known);
+        g.set_tracking(true).unwrap();
+        g.slew(target).unwrap();
+
+        // or set zero by hand
+        drop(g);
+        sim.0.lock().unwrap().mount.power_cycle(Instant::now());
+        let mut g = open();
+        assert_eq!(g.status().unwrap().position_state, PositionState::Unknown);
+        g.set_home_here().unwrap();
+        assert_eq!(g.status().unwrap().position_state, PositionState::Assumed);
     }
 
     #[test]

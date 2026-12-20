@@ -5,12 +5,19 @@
 //! behaviour only. Park is the home position (`:hC#`) with tracking
 //! stopped, as INDI does: older firmware parks horizontally with `:hP#`,
 //! and only `:Spu#` releases that latch. The parked state is held by this
-//! driver and is not read back from the mount.
+//! driver, not read back from the mount, and kept between sessions in the
+//! worker's state file.
+//!
+//! The AM mounts keep their own position; the protocol has no home search
+//! (INDI's `lx200am5` notes none) and no way to take the present position
+//! as home, so the position is as the mount assumes it.
 use anyhow::{Result, ensure};
 use regain_mount::lx200::{Exchange, Reply, Session, commands};
 use regain_mount::{
-    Capabilities, Equatorial, GuideDirection, Identity, Mount, Site, Status, check_guide_rate,
+    Capabilities, Equatorial, GuideDirection, Identity, Mount, PositionState, Site, Status,
+    check_guide_rate,
 };
+use serde_json::{Value, json};
 use std::time::{Duration, Instant};
 
 pub mod simulation;
@@ -82,6 +89,8 @@ impl<E: Exchange> Mount for AmMount<E> {
             park: true,
             unpark: true,
             home: true,
+            home_search: false,
+            set_home: false,
             sync: true,
             pulse_guide: true,
             set_guide_rate: true,
@@ -104,6 +113,7 @@ impl<E: Exchange> Mount for AmMount<E> {
         }
         Ok(Status {
             position,
+            position_state: PositionState::Assumed,
             pier_side,
             tracking,
             slewing,
@@ -177,6 +187,15 @@ impl<E: Exchange> Mount for AmMount<E> {
 
     fn set_site(&mut self, site: Site) -> Result<()> {
         commands::site(&mut self.session, "", site)
+    }
+
+    fn memory(&self) -> Value {
+        json!({"parked": self.parked, "parking": self.parking})
+    }
+
+    fn restore(&mut self, memory: &Value) {
+        self.parked = memory["parked"] == true;
+        self.parking = !self.parked && memory["parking"] == true;
     }
 
     fn set_time(&mut self, unix_seconds: i64, utc_offset_hours: f64) -> Result<()> {
@@ -268,6 +287,31 @@ mod tests {
         assert!(
             (p.ra_hours - 3.0).abs() < 2.0 / 3600.0 && (p.dec_degrees + 10.0).abs() < 1.0 / 3600.0
         );
+    }
+
+    #[test]
+    fn the_parked_state_outlives_the_session() {
+        let mut m = AmMount::new(simulation::new()).unwrap();
+        let ra = (m.exchange_mut().mount.lst(Instant::now()) - 1.0).rem_euclid(24.0);
+        m.slew(Equatorial::new(ra, 30.0).unwrap()).unwrap();
+        wait_for(&mut m, |s| !s.slewing);
+        m.park().unwrap();
+        wait_for(&mut m, |s| s.parked);
+        let memory = m.memory();
+
+        // the next session starts on a mount at home that does not say it is parked
+        let mut m = AmMount::new(simulation::new()).unwrap();
+        assert!(!m.status().unwrap().parked);
+        m.restore(&memory);
+        assert!(m.status().unwrap().parked);
+        assert!(m.slew(Equatorial::new(ra, 30.0).unwrap()).is_err());
+
+        // a park the last session left under way finishes as parked
+        let mut m = AmMount::new(simulation::new()).unwrap();
+        m.restore(&json!({"parked": false, "parking": true}));
+        assert!(m.status().unwrap().parked);
+        let c = m.capabilities();
+        assert!(c.home && !c.home_search && !c.set_home);
     }
 
     #[test]

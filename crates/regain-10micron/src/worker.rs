@@ -6,7 +6,7 @@ use regain_mount::lx200::Lx200;
 use regain_mount::worker::{self, Address};
 use std::time::Duration;
 
-const USAGE: &str = "regain-device 10micron mount status|serve (--tcp HOST[:3490] | --port PATH [--baud 9600] | --simulate)";
+const USAGE: &str = "regain-device 10micron mount status|serve (--tcp HOST[:3490] | --port PATH [--baud 9600] | --simulate) [--state PATH]";
 
 pub fn run(args: Vec<String>) -> Result<()> {
     let args = worker::parse_args(&args, USAGE)?;
@@ -30,5 +30,5 @@ pub fn run(args: Vec<String>) -> Result<()> {
             ))?)
         }
     };
-    worker::run(&args.action, mount)
+    worker::run(&args.action, mount, args.state)
 }

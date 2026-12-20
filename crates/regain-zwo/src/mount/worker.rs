@@ -6,7 +6,7 @@ use regain_mount::lx200::Lx200;
 use regain_mount::worker::{self, Address};
 use std::time::Duration;
 
-const USAGE: &str = "regain-device zwo mount status|serve (--port PATH [--baud 9600] | --tcp HOST:PORT | --simulate)";
+const USAGE: &str = "regain-device zwo mount status|serve (--port PATH [--baud 9600] | --tcp HOST:PORT | --simulate) [--state PATH]";
 
 pub fn run(args: Vec<String>) -> Result<()> {
     let args = worker::parse_args(&args, USAGE)?;
@@ -23,5 +23,5 @@ pub fn run(args: Vec<String>) -> Result<()> {
             Duration::from_millis(20),
         ))?),
     };
-    worker::run(&args.action, mount)
+    worker::run(&args.action, mount, args.state)
 }
