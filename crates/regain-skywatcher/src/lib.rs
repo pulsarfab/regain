@@ -31,10 +31,14 @@ use protocol::{DEC, Motor, RA, ZERO, hex24, parse_status, parse24};
 /// The EQMOD cable rate; mounts with a built-in USB port use 115200.
 pub const BAUD: u32 = 9600;
 const SIDEREAL_DEG_PER_SECOND: f64 = SIDEREAL_ARCSEC_PER_SECOND / 3600.0;
-/// Corrective gotos after a slew. The sky turns during the slew and while
-/// the stopped axes wait for the next poll to start tracking; tracking
-/// starts at the first poll that finds the mount within an arcsecond.
+/// Corrective gotos after a slew, for the sky's turn while the axes moved
+/// or stood waiting for tracking to start.
 const MAX_CORRECTIONS: u8 = 8;
+/// How close a slew must end, in degrees on either axis.
+const SLEW_TOLERANCE: f64 = 1.0 / 3600.0;
+/// The longest a corrective goto is waited for before tracking starts;
+/// a longer one is left to the polls.
+const CORRECTION_WAIT: Duration = Duration::from_secs(3);
 
 /// Mechanical axis angles in degrees: zero is the power-on home position.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -98,6 +102,16 @@ enum Goal {
     Home,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct Slewing {
+    goal: Goal,
+    /// Corrective gotos made toward the goal.
+    corrections: u8,
+    /// The axes have arrived and RA is tracking; the pointing is checked
+    /// at the next poll.
+    checking: bool,
+}
+
 pub struct SkyWatcher<M: Motor> {
     motor: M,
     fault: Option<String>,
@@ -108,8 +122,7 @@ pub struct SkyWatcher<M: Motor> {
     guide_rate: f64,
     /// Sync offset: RA hours and Dec degrees added to the axes' sky.
     offset: (f64, f64),
-    /// The goal, and how many corrective gotos have been made toward it.
-    slew: Option<(Goal, u8)>,
+    slew: Option<Slewing>,
     tracking: bool,
     parked: bool,
     pulse_until: Option<Instant>,
@@ -292,7 +305,11 @@ impl<M: Motor> SkyWatcher<M> {
         self.tracking = false;
         self.goto_axis(RA, axes.ra)?;
         self.goto_axis(DEC, axes.dec)?;
-        self.slew = Some((goal, 0));
+        self.slew = Some(Slewing {
+            goal,
+            corrections: 0,
+            checking: false,
+        });
         Ok(())
     }
 
@@ -306,28 +323,58 @@ impl<M: Motor> SkyWatcher<M> {
         Ok(())
     }
 
-    /// Advances a slew: corrective gotos for the sky's turn during the
-    /// last, each shorter than the one before, then tracking.
+    /// Advances a slew. When the axes arrive, RA starts tracking and the
+    /// pointing is checked at the next poll: the sky turned while the axes
+    /// moved and while they stood waiting for that poll, but once RA
+    /// tracks the error no longer grows, so it can be measured however late
+    /// the poll comes. A slew off by more than the tolerance is corrected
+    /// with a short goto, waited for here so that tracking starts the
+    /// moment it ends, and checked again.
     fn advance(&mut self) -> Result<()> {
-        let Some((goal, corrections)) = self.slew else {
+        let Some(slewing) = self.slew else {
             return Ok(());
         };
-        if self.running(RA)? || self.running(DEC)? {
+        if self.running(DEC)? || (!slewing.checking && self.running(RA)?) {
             return Ok(());
         }
-        match goal {
+        match slewing.goal {
             Goal::Track(raw) => {
+                if !slewing.checking {
+                    self.run_axis(RA, self.tracking_rate())?;
+                    self.slew = Some(Slewing {
+                        checking: true,
+                        ..slewing
+                    });
+                    return Ok(());
+                }
                 let want = to_axes(raw, self.lst(), self.north());
                 let have = self.axes()?;
                 let off = (want.ra - have.ra).abs().max((want.dec - have.dec).abs());
-                if corrections < MAX_CORRECTIONS && off > 1.0 / 3600.0 {
+                if slewing.corrections < MAX_CORRECTIONS && off > SLEW_TOLERANCE {
                     self.goto_axis(RA, want.ra)?;
                     self.goto_axis(DEC, want.dec)?;
-                    self.slew = Some((goal, corrections + 1));
+                    let corrections = slewing.corrections + 1;
+                    let end = Instant::now() + CORRECTION_WAIT;
+                    while self.running(RA)? || self.running(DEC)? {
+                        if Instant::now() >= end {
+                            self.slew = Some(Slewing {
+                                goal: slewing.goal,
+                                corrections,
+                                checking: false,
+                            });
+                            return Ok(());
+                        }
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    self.run_axis(RA, self.tracking_rate())?;
+                    self.slew = Some(Slewing {
+                        goal: slewing.goal,
+                        corrections,
+                        checking: true,
+                    });
                     return Ok(());
                 }
                 self.slew = None;
-                self.run_axis(RA, self.tracking_rate())?;
                 self.tracking = true;
             }
             Goal::Park => {
