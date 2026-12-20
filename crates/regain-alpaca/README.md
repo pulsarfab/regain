@@ -1,9 +1,10 @@
 # regain-alpaca
 
 Alpaca server for ZWO cameras, CAA and Falcon V2 rotators, EFW filter wheels, EAF,
-FocusCube3 and ETA focusers, and the OFP2 flat panel. Cameras can reread or
-retake an image after a failed USB download. Add camera, focuser, and rotator
-slots for multiple devices; each slot keeps a stable device number.
+FocusCube3 and ETA focusers, the OFP2 flat panel, and (preview) ZWO, iOptron,
+Sky-Watcher and 10Micron mounts as Alpaca telescopes. Cameras can reread or
+retake an image after a failed USB download. Add camera, focuser, rotator and
+mount slots for multiple devices; each slot keeps a stable device number.
 
 ```sh
 cargo install regain-alpaca regain-device

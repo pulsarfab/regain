@@ -1,6 +1,6 @@
 [package]
 name = "regain-alpaca"
-description = "Alpaca server for cameras, rotators, filter wheels, focusers and flat panels, with camera download recovery"
+description = "Alpaca server for cameras, mounts, rotators, filter wheels, focusers and flat panels, with camera download recovery"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

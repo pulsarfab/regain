@@ -298,6 +298,7 @@ tested on Windows USB 3 only. See [USB 2 support and validation](docs/usb2-camer
 | **[Pegasus Astro Falcon V2](docs/falcon-v2.md)** | USB serial | Rotation, sync, reverse, origin reset and explicit multi-turn; hardware tested on Windows through NINA, ASCOM and Alpaca |
 | **Deep Sky Dad OFP2** | USB serial | Cover open/close/halt and panel brightness |
 | **Wanderer Astro ETA M54** | USB serial | Back focus preserving tilt, three point targets; no hardware halt. Physical movement validation pending. |
+| **[Mounts (preview)](docs/mounts.md)**: ZWO AM3/AM5/AM5N, iOptron CEM/GEM/HEM, Sky-Watcher EQ family, 10Micron GM | USB serial; 10Micron TCP | Slew, sync, abort, tracking, pulse guiding, guide rate, park, home and site. Each mount reports whether its position is known, assumed or unknown after a crash or power cut, and refuses to move while it is unknown; iOptron home-sensor search. Served as Alpaca telescopes by `regain-alpaca`, so NINA, ASCOM Platform 7 clients and Alpaca clients can use them. Tested against protocol simulators; physical acceptance pending. |
 
 See [hardware support](https://pulsarfab.com/docs/regain/hardware.html) for supported
 accessory variants and setup requirements. SDK-free cameras still need the OS
@@ -398,14 +399,17 @@ workers build with `cargo build --workspace --release --locked`;
 permissions. Native CI artifacts cover x86-64 and ARM64; they are not macOS-notarized.
 
 Hardware code is grouped by vendor: `regain-zwo`, `regain-pegasus`,
-`regain-deepskydad`, and `regain-wanderer`. They share `regain-transport` for
-serial I/O and `regain-worker` for accessory IPC. Packages use one
+`regain-deepskydad`, `regain-wanderer`, `regain-ioptron`, `regain-skywatcher`
+and `regain-10micron`. They share `regain-transport` for serial I/O,
+`regain-worker` for accessory IPC and `regain-mount` for mount types, framing
+and simulation. Packages use one
 hardware executable, `regain-device`, with vendor/device subcommands:
 
 ```sh
 regain-device zwo camera-sdk --list --simulate
 regain-device pegasus fc3 status --serial SIMULATION --simulate
 regain-device wanderer eta status --serial SIMULATION --simulate
+regain-device zwo mount status --simulate
 ```
 
 NINA, ASCOM and Alpaca select these modes automatically, keeping separate

@@ -1,0 +1,17 @@
+[package]
+name = "regain-10micron"
+description = "SDK-free 10Micron GM-series mount protocol for PulsarFab regain"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme = "README.md"
+keywords = ["astronomy", "telescope", "mount", "10micron", "lx200"]
+categories = ["science", "hardware-support"]
+
+[dependencies]
+anyhow = "1"
+regain-mount.workspace = true

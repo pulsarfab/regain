@@ -40,6 +40,58 @@ pub(crate) fn known_member(kind: &str, member: &str, put: bool) -> bool {
             .iter()
             .any(|p| p.member() == member),
         "safetymonitor" => member == "issafe",
+        "telescope" => matches!(
+            member,
+            "alignmentmode"
+                | "altitude"
+                | "aperturearea"
+                | "aperturediameter"
+                | "athome"
+                | "atpark"
+                | "azimuth"
+                | "canfindhome"
+                | "canpark"
+                | "canpulseguide"
+                | "cansetdeclinationrate"
+                | "cansetguiderates"
+                | "cansetpark"
+                | "cansetpierside"
+                | "cansetrightascensionrate"
+                | "cansettracking"
+                | "canslew"
+                | "canslewaltaz"
+                | "canslewaltazasync"
+                | "canslewasync"
+                | "cansync"
+                | "cansyncaltaz"
+                | "canunpark"
+                | "declination"
+                | "declinationrate"
+                | "doesrefraction"
+                | "equatorialsystem"
+                | "focallength"
+                | "guideratedeclination"
+                | "guideraterightascension"
+                | "ispulseguiding"
+                | "rightascension"
+                | "rightascensionrate"
+                | "sideofpier"
+                | "siderealtime"
+                | "siteelevation"
+                | "sitelatitude"
+                | "sitelongitude"
+                | "slewing"
+                | "slewsettletime"
+                | "targetdeclination"
+                | "targetrightascension"
+                | "tracking"
+                | "trackingrate"
+                | "trackingrates"
+                | "utcdate"
+                | "axisrates"
+                | "canmoveaxis"
+                | "destinationsideofpier"
+        ),
         "switch" => matches!(
             member,
             "maxswitch"
@@ -101,6 +153,34 @@ fn form_parameters(kind: &str, member: &str) -> Option<&'static [&'static str]> 
             ("switch", "setswitchname") => &["Id", "Name"],
             ("switch", "cancelasync") => &["Id"],
             ("observingconditions", "averageperiod") => &["AveragePeriod"],
+            (
+                "telescope",
+                "abortslew" | "findhome" | "park" | "unpark" | "setpark" | "slewtotarget"
+                | "slewtotargetasync" | "synctotarget",
+            ) => &[],
+            ("telescope", "declinationrate") => &["DeclinationRate"],
+            ("telescope", "rightascensionrate") => &["RightAscensionRate"],
+            ("telescope", "doesrefraction") => &["DoesRefraction"],
+            ("telescope", "guideratedeclination") => &["GuideRateDeclination"],
+            ("telescope", "guideraterightascension") => &["GuideRateRightAscension"],
+            ("telescope", "moveaxis") => &["Axis", "Rate"],
+            ("telescope", "pulseguide") => &["Direction", "Duration"],
+            ("telescope", "sideofpier") => &["SideOfPier"],
+            ("telescope", "siteelevation") => &["SiteElevation"],
+            ("telescope", "sitelatitude") => &["SiteLatitude"],
+            ("telescope", "sitelongitude") => &["SiteLongitude"],
+            ("telescope", "slewsettletime") => &["SlewSettleTime"],
+            ("telescope", "slewtoaltaz" | "slewtoaltazasync" | "synctoaltaz") => {
+                &["Azimuth", "Altitude"]
+            }
+            ("telescope", "slewtocoordinates" | "slewtocoordinatesasync" | "synctocoordinates") => {
+                &["RightAscension", "Declination"]
+            }
+            ("telescope", "targetdeclination") => &["TargetDeclination"],
+            ("telescope", "targetrightascension") => &["TargetRightAscension"],
+            ("telescope", "tracking") => &["Tracking"],
+            ("telescope", "trackingrate") => &["TrackingRate"],
+            ("telescope", "utcdate") => &["UTCDate"],
             ("observingconditions", "refresh") => &[],
             _ => return None,
         },

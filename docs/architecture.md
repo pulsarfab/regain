@@ -53,16 +53,22 @@ NINA / ASCOM / Alpaca
                     +-- regain-pegasus: FocusCube3, Falcon V2
                     +-- regain-deepskydad: OFP2
                     +-- regain-wanderer: ETA M54
+                    +-- regain-zwo, regain-ioptron, regain-skywatcher,
+                        regain-10micron: mounts, on regain-mount
 ```
 
 ## Crate boundaries
 
 | Crate | Responsibility |
 | --- | --- |
-| `regain-zwo` | ZWO protocols, camera processing and ZWO HID report transport |
+| `regain-zwo` | ZWO protocols, camera processing, ZWO HID report transport and AM mounts (`mount` feature) |
 | `regain-pegasus` | Pegasus protocols; `fc3` and `falcon` modules; shared serial framing |
 | `regain-deepskydad` | DeepSkyDad protocols; `ofp2` module |
 | `regain-wanderer` | Wanderer Astro protocols; `eta` module |
+| `regain-mount` | Mount trait and types, serial/TCP links, LX200 framing, simulated mount and mount worker |
+| `regain-ioptron` | iOptron command language V3 mounts |
+| `regain-skywatcher` | Sky-Watcher motor controller protocol, axis geometry and slew/guide timing |
+| `regain-10micron` | 10Micron GM-series mounts |
 | `regain-transport` | Serial candidate enumeration, explicit port settings and bounded frame reads |
 | `regain-worker` | Bounded accessory JSON-line input, reply envelopes and polling loop |
 | `regain-core` | Camera sessions, capture recovery and child-process ownership |

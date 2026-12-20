@@ -9,7 +9,7 @@
   <ItemGroup>
     <ProjectReference Include="../Regain.Rotator/Regain.Rotator.csproj" />
     <PackageReference Include="ASCOM.DeviceInterfaces" Version="7.1.2" />
-    <PackageReference Include="System.Text.Json" Version="10.0.8" />
+    <PackageReference Include="System.Text.Json" Version="10.0.16" />
   </ItemGroup>
   <ItemGroup><Compile Include="../Shared/LocalComServer.cs" Link="LocalComServer.cs" /></ItemGroup>
 </Project>
