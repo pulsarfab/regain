@@ -91,6 +91,7 @@ impl<E: Exchange> Mount for AmMount<E> {
             home: true,
             home_search: false,
             set_home: false,
+            absolute_encoders: false,
             sync: true,
             pulse_guide: true,
             set_guide_rate: true,

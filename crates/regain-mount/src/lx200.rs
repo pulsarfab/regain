@@ -28,10 +28,19 @@ pub trait Exchange: Send {
     /// Reads a further `#`-terminated text, for commands whose reply
     /// depends on the first byte (`:MS#` answers `0`, or `1` and a reason).
     fn read_hash(&mut self) -> Result<String>;
+    /// Sends a command whose one-byte reply may come at once or only when
+    /// what it started has finished: `None` when none came in time. The
+    /// caller must then expect the byte ahead of a later reply.
+    fn exchange_late(&mut self, command: &str) -> Result<Option<String>> {
+        self.exchange(command, Reply::Byte).map(Some)
+    }
 }
 impl<T: Exchange + ?Sized> Exchange for Box<T> {
     fn exchange(&mut self, command: &str, reply: Reply) -> Result<String> {
         (**self).exchange(command, reply)
+    }
+    fn exchange_late(&mut self, command: &str) -> Result<Option<String>> {
+        (**self).exchange_late(command)
     }
     fn read_hash(&mut self) -> Result<String> {
         (**self).read_hash()
@@ -137,6 +146,19 @@ impl Exchange for Lx200 {
         let deadline = Instant::now() + self.timeout;
         Self::text(read_until(&mut self.link, b'#', MAX_REPLY, deadline)?)
     }
+    fn exchange_late(&mut self, command: &str) -> Result<Option<String>> {
+        self.exchange(command, Reply::None)?;
+        let deadline = Instant::now() + self.timeout;
+        match read_byte(&mut self.link, deadline) {
+            Ok(b) => {
+                ensure!(b.is_ascii_graphic(), "Invalid reply byte to {command}");
+                Ok(Some((b as char).to_string()))
+            }
+            // silence until the deadline: the reply is still to come
+            Err(_) if Instant::now() >= deadline => Ok(None),
+            Err(e) => Err(e).with_context(|| format!("No reply to {command}")),
+        }
+    }
 }
 
 /// A session over an [`Exchange`] that latches the first failure, as
@@ -186,6 +208,16 @@ impl<E: Exchange> Session<E> {
             return Err(self.latch(format!("Unexpected reply {r:?} to {command}")));
         }
         Ok(())
+    }
+    /// Sends a command whose one-byte reply may come late
+    /// ([`Exchange::exchange_late`]); silence is not a fault.
+    pub fn send_late(&mut self, command: &str) -> Result<Option<String>> {
+        if let Some(f) = &self.fault {
+            bail!("Session fault; reconnect after inspecting the mount: {f}");
+        }
+        self.exchange.exchange_late(command).inspect_err(|e| {
+            self.fault = Some(format!("{e:#}"));
+        })
     }
     pub fn read_hash(&mut self) -> Result<String> {
         if let Some(f) = &self.fault {

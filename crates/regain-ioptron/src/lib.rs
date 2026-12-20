@@ -7,10 +7,18 @@
 //! degrees of arc.
 //!
 //! Home is the mount's zero position: `:MH#` slews to it, `:SZP#` takes
-//! the present position as zero, and `:MSH#` searches for it with the home
-//! sensors of the models that have them, which re-establishes the
-//! position after the mount lost it. INDI offers the search on the CEM,
-//! GEM45, HAE, HAZ and HEM models; a mount without sensors refuses it.
+//! the present position as zero, and `:MSH#` searches for it with the
+//! zero position sensors of the models that have them, which
+//! re-establishes the position after the mount lost it. Which models have
+//! them follows iOptron's manuals ([`has_home_sensors`]).
+//!
+//! `:MSH#` answers `1`, by the protocol document at once; one field report
+//! has it answering only when the search ends, some 20 s later. So the
+//! reply is read with the usual timeout, and if none comes it is expected
+//! ahead of a later status reply, where it is taken off. A search counts
+//! as finished only once the mount has been seen moving and has stopped at
+//! its zero position: a mount that lost power reports itself at zero
+//! wherever it stands.
 use anyhow::{Context, Result, bail, ensure};
 use regain_mount::lx200::{Exchange, Reply, Session};
 use regain_mount::{
@@ -56,12 +64,30 @@ pub fn model_name(code: &str) -> Option<&'static str> {
     })
 }
 
-/// Whether a model has home sensors to search with, as INDI's `ioptronv3`
-/// decides it.
+/// Whether a model has zero position sensors to search with. iOptron's
+/// manuals give "Search Zero Position" for the CEM40, GEM45, CEM60,
+/// CEM70, CEM120, HEM27, HEM44 and HAE series; the CEM26 and GEM28 have
+/// only Goto and Set Zero Position, set by hand against their axis locks.
+/// INDI's `ioptronv3` offers the search on every CEM, the CEM26 included.
 pub fn has_home_sensors(model: &str) -> bool {
-    ["CEM", "GEM45", "HAE", "HAZ", "HEM"]
+    ["CEM40", "GEM45", "CEM60", "CEM70", "CEM120", "HEM", "HAE"]
         .iter()
-        .any(|m| model.contains(m))
+        .any(|m| model.starts_with(m))
+}
+
+/// The longest a home search may take before it is stopped.
+const SEARCH_TIMEOUT: Duration = Duration::from_secs(180);
+/// A search the mount accepted must have started moving by then.
+const SEARCH_START: Duration = Duration::from_secs(15);
+/// How long a failed search's reason is reported in the status.
+const FAILURE_SHOWN: Duration = Duration::from_secs(30);
+
+/// A home search under way.
+#[derive(Debug, Clone, Copy)]
+struct Search {
+    started: Instant,
+    from: Equatorial,
+    moved: bool,
 }
 
 /// `:GLS#`'s system status digit.
@@ -140,6 +166,15 @@ pub struct IoptronMount<E: Exchange> {
     identity: Identity,
     home_sensors: bool,
     pulse_until: Option<Instant>,
+    guide_rate: Option<f64>,
+    search: Option<Search>,
+    /// A home search found home in this session.
+    homed: bool,
+    /// Why the last home search failed, and when.
+    failed: Option<(String, Instant)>,
+    /// `:MSH#`'s reply has not come: it may precede a later reply, until
+    /// this time.
+    stray_until: Option<Instant>,
 }
 
 impl<E: Exchange> IoptronMount<E> {
@@ -165,6 +200,11 @@ impl<E: Exchange> IoptronMount<E> {
             },
             home_sensors: has_home_sensors(model),
             pulse_until: None,
+            guide_rate: None,
+            search: None,
+            homed: false,
+            failed: None,
+            stray_until: None,
         };
         mount.status()?;
         Ok(mount)
@@ -179,16 +219,73 @@ impl<E: Exchange> IoptronMount<E> {
         self.session.inner_mut()
     }
 
+    /// Sends a status query whose reply starts with a sign, taking off a
+    /// late `:MSH#` reply that came ahead of it.
+    fn query(&mut self, command: &str, length: usize) -> Result<String> {
+        let mut r = self.session.send(command, Reply::Hash)?;
+        if self.stray_until.is_some_and(|t| Instant::now() > t) {
+            self.stray_until = None;
+        }
+        if self.stray_until.is_some()
+            && r.len() == length + 1
+            && (r.starts_with('0') || r.starts_with('1'))
+        {
+            self.stray_until = None;
+            if r.starts_with('0') && self.search.is_some() {
+                self.fail("The mount refused the home search");
+            }
+            r.remove(0);
+        }
+        Ok(r)
+    }
+
     fn system(&mut self) -> Result<System> {
-        let r = self.session.send(":GLS#", Reply::Hash)?;
+        let r = self.query(":GLS#", 23)?;
         parse_system(&r).map_err(|e| self.session.latch(format!("{e:#}")))
     }
 
+    fn fail(&mut self, why: &str) {
+        self.search = None;
+        self.failed = Some((why.to_owned(), Instant::now()));
+    }
+
+    /// Refuses motion while parked or searching for home, and clears the
+    /// last search's failure, which the caller has moved on from.
     fn movable(&mut self) -> Result<()> {
+        ensure!(
+            self.search.is_none(),
+            "A home search is under way; abort it first"
+        );
+        self.failed = None;
         ensure!(
             self.system()? != System::Parked,
             "The mount is parked; unpark it first"
         );
+        Ok(())
+    }
+
+    /// Follows a home search: done once the mount has moved and stopped at
+    /// zero, failed if it never moves, stops elsewhere or takes too long.
+    fn advance_search(&mut self, system: System, position: Equatorial) -> Result<()> {
+        let Some(mut search) = self.search else {
+            return Ok(());
+        };
+        if system == System::Slewing || search.from.separation(position) > 0.05 {
+            search.moved = true;
+        }
+        self.search = Some(search);
+        let elapsed = search.started.elapsed();
+        if search.moved && system == System::Home {
+            self.search = None;
+            self.homed = true;
+        } else if search.moved && system != System::Slewing {
+            self.fail("The home search stopped short of the zero position");
+        } else if !search.moved && elapsed > SEARCH_START {
+            self.fail("The mount did not move for the home search");
+        } else if elapsed > SEARCH_TIMEOUT {
+            self.session.stop(":Q#")?;
+            self.fail("The home search took too long and was stopped");
+        }
         Ok(())
     }
 
@@ -213,6 +310,7 @@ impl<E: Exchange> Mount for IoptronMount<E> {
             home: true,
             home_search: self.home_sensors,
             set_home: true,
+            absolute_encoders: false,
             sync: true,
             pulse_guide: true,
             set_guide_rate: true,
@@ -223,28 +321,50 @@ impl<E: Exchange> Mount for IoptronMount<E> {
 
     fn status(&mut self) -> Result<Status> {
         let system = self.system()?;
-        let r = self.session.send(":GEP#", Reply::Hash)?;
+        let r = self.query(":GEP#", 20)?;
         let (position, pier_side) =
             parse_position(&r).map_err(|e| self.session.latch(format!("{e:#}")))?;
-        let rate = self.session.send(":AG#", Reply::Hash)?;
-        let guide_rate = (rate.len() == 4)
-            .then(|| digits(&rate[..2]).ok())
-            .flatten()
-            .map(|r| r as f64 / 100.0);
+        // the guide rate reply is digits, which a late byte would join:
+        // it is not asked for while one may come
+        if self.stray_until.is_none() {
+            let rate = self.session.send(":AG#", Reply::Hash)?;
+            self.guide_rate = (rate.len() == 4)
+                .then(|| digits(&rate[..2]).ok())
+                .flatten()
+                .map(|r| r as f64 / 100.0);
+        }
+        self.advance_search(system, position)?;
+        if self
+            .failed
+            .as_ref()
+            .is_some_and(|(_, at)| at.elapsed() > FAILURE_SHOWN)
+        {
+            self.failed = None;
+        }
+        let fault = self.session.fault().map(str::to_owned).or_else(|| {
+            self.failed
+                .as_ref()
+                .map(|(why, _)| format!("Home search failed: {why}"))
+        });
         Ok(Status {
             position,
-            position_state: PositionState::Assumed,
+            position_state: if self.homed {
+                PositionState::Known
+            } else {
+                PositionState::Assumed
+            },
             pier_side,
             tracking: matches!(
                 system,
                 System::Tracking | System::Guiding | System::TrackingPec
             ),
-            slewing: matches!(system, System::Slewing | System::MeridianFlipping),
+            slewing: self.search.is_some()
+                || matches!(system, System::Slewing | System::MeridianFlipping),
             parked: system == System::Parked,
-            at_home: system == System::Home,
+            at_home: system == System::Home && self.search.is_none(),
             pulse_guiding: self.pulse_until.is_some_and(|t| Instant::now() < t),
-            guide_rate,
-            fault: self.session.fault().map(str::to_owned),
+            guide_rate: self.guide_rate,
+            fault,
         })
     }
 
@@ -257,12 +377,19 @@ impl<E: Exchange> Mount for IoptronMount<E> {
     }
 
     fn abort(&mut self) -> Result<()> {
+        self.search = None;
+        self.failed = None;
         self.session.stop(":Q#")
     }
 
     fn set_tracking(&mut self, enabled: bool) -> Result<()> {
         if enabled {
             self.movable()?;
+        } else {
+            ensure!(
+                self.search.is_none(),
+                "A home search is under way; abort it first"
+            );
         }
         self.session
             .ack(if enabled { ":ST1#" } else { ":ST0#" }, "1")
@@ -270,6 +397,10 @@ impl<E: Exchange> Mount for IoptronMount<E> {
 
     fn pulse_guide(&mut self, direction: GuideDirection, ms: u32) -> Result<()> {
         check_pulse(ms)?;
+        ensure!(
+            self.search.is_none(),
+            "A home search is under way; abort it first"
+        );
         let d = match direction {
             GuideDirection::North => 'E',
             GuideDirection::South => 'C',
@@ -298,6 +429,10 @@ impl<E: Exchange> Mount for IoptronMount<E> {
     }
 
     fn park(&mut self) -> Result<()> {
+        ensure!(
+            self.search.is_none(),
+            "A home search is under way; abort it first"
+        );
         self.session.ack(":MP1#", "1")
     }
 
@@ -317,14 +452,32 @@ impl<E: Exchange> Mount for IoptronMount<E> {
             self.identity.model
         );
         self.movable()?;
-        let r = self.session.send(":MSH#", Reply::Byte)?;
-        ensure!(r == "1", "The mount refused the home search");
+        let (from, _) = parse_position(&self.query(":GEP#", 20)?)
+            .map_err(|e| self.session.latch(format!("{e:#}")))?;
+        match self.session.send_late(":MSH#")?.as_deref() {
+            Some("1") => (),
+            Some("0") => bail!("The mount refused the home search"),
+            Some(r) => {
+                return Err(self
+                    .session
+                    .latch(format!("Unexpected reply {r:?} to :MSH#")));
+            }
+            None => self.stray_until = Some(Instant::now() + SEARCH_TIMEOUT),
+        }
+        self.homed = false;
+        self.search = Some(Search {
+            started: Instant::now(),
+            from,
+            moved: false,
+        });
         Ok(())
     }
 
     fn set_home_here(&mut self) -> Result<()> {
         self.movable()?;
-        self.session.ack(":SZP#", "1")
+        self.session.ack(":SZP#", "1")?;
+        self.homed = false;
+        Ok(())
     }
 
     fn set_site(&mut self, site: Site) -> Result<()> {
@@ -370,10 +523,50 @@ mod tests {
         for m in ["CEM40", "CEM70-EC", "CEM120-EC2", "GEM45", "HEM44A"] {
             assert!(has_home_sensors(m), "{m}");
         }
-        assert!(!has_home_sensors("GEM28"));
+        for m in ["GEM28", "GEM28-EC", "CEM26", "CEM26-EC"] {
+            assert!(!has_home_sensors(m), "{m}");
+        }
         let m = IoptronMount::new(simulation::new()).unwrap();
         let c = m.capabilities();
-        assert!(c.home_search && c.set_home && c.home);
+        assert!(c.home_search && c.set_home && c.home && !c.absolute_encoders);
+
+        let mut sim = simulation::new();
+        sim.code = "0026".into();
+        let mut m = IoptronMount::new(sim).unwrap();
+        assert!(!m.capabilities().home_search);
+        let e = m.search_home().unwrap_err().to_string();
+        assert!(e.contains("CEM26 has no home sensors"), "{e}");
+        assert!(!m.exchange_mut().log.iter().any(|c| c == ":MSH#"));
+    }
+
+    #[test]
+    fn a_search_reply_that_comes_at_the_end_is_taken_off_the_status() {
+        let mut sim = simulation::new();
+        sim.late_search_reply = true;
+        let mut m = IoptronMount::new(sim).unwrap();
+        m.search_home().unwrap();
+        let s = m.status().unwrap();
+        assert!(s.slewing && !s.at_home, "{s:?}");
+        assert!(m.slew(Equatorial::new(8.0, 30.0).unwrap()).is_err());
+        let s = wait_for(&mut m, |s| !s.slewing);
+        assert!(s.at_home, "{s:?}");
+        assert_eq!(s.position_state, PositionState::Known);
+        assert_eq!(s.fault, None);
+        // the replies after it are whole
+        let s = m.status().unwrap();
+        assert_eq!(s.guide_rate, Some(0.5));
+        assert!(m.fault().is_none());
+    }
+
+    #[test]
+    fn an_aborted_search_proves_nothing() {
+        let mut m = IoptronMount::new(simulation::new()).unwrap();
+        m.search_home().unwrap();
+        assert!(m.status().unwrap().slewing);
+        m.abort().unwrap();
+        let s = m.status().unwrap();
+        assert!(!s.slewing);
+        assert_eq!(s.position_state, PositionState::Assumed);
     }
 
     #[test]

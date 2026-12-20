@@ -37,6 +37,52 @@ pub fn parse24(s: &str) -> Result<u32> {
     Ok(b(0)? | b(2)? << 8 | b(4)? << 16)
 }
 
+/// `q` with this data asks for the axis's features (`=ABCDEF`, nibbles).
+pub const INQUIRE_FEATURES: u32 = 0x01;
+/// `q` with this data reads the home indexer.
+pub const READ_INDEX: u32 = 0x00;
+/// `W` with this data resets the home indexer.
+pub const RESET_INDEX: u32 = 0x08;
+
+/// What a controller's feature inquiry reports: the EQ8, AZ-EQ6 and
+/// AZ-EQ5 have home index sensors and auxiliary (dual) encoders. Older
+/// controllers refuse the inquiry.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Features {
+    pub home_sensors: bool,
+    pub aux_encoders: bool,
+}
+pub fn parse_features(data: &str) -> Result<Features> {
+    ensure!(
+        data.len() == 6 && data.bytes().all(|b| b.is_ascii_hexdigit()),
+        "Invalid feature reply {data:?}"
+    );
+    // the second nibble: 8 AZ/EQ, 4 home sensors, 2 PPEC, 1 dual encoders
+    let b = u8::from_str_radix(&data[1..2], 16)?;
+    Ok(Features {
+        home_sensors: b & 4 != 0,
+        aux_encoders: b & 1 != 0,
+    })
+}
+
+/// The home indexer after a reset: which side of the sensor the axis is
+/// on, or the count at which the sensor tripped since.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Index {
+    /// Below home: the sensor lies toward higher counts.
+    Below,
+    /// Above home: the sensor lies toward lower counts.
+    Above,
+    Tripped(u32),
+}
+pub fn parse_index(data: &str) -> Result<Index> {
+    Ok(match parse24(data)? {
+        0 => Index::Below,
+        0xFF_FFFF => Index::Above,
+        count => Index::Tripped(count),
+    })
+}
+
 /// The meaning of an `!` error code.
 pub fn error_text(code: &str) -> &'static str {
     match code {

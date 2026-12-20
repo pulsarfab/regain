@@ -16,17 +16,29 @@
 //!   from home and taken that place as home. Its position is unknown.
 //! - Otherwise the mount kept its count, and the saved state stands.
 //!
+//! The position also becomes unknown while the mount runs:
+//!
+//! - when the driver sees the axes moved without the motors, by hand with
+//!   the clutches open (Sky-Watcher mounts with auxiliary encoders), and
+//! - when a sync, from a plate solve say, is more than
+//!   [`SYNC_LIMIT_DEGREES`] from where the mount says it points. Either
+//!   the count or the solve is wrong, and the guard cannot tell which; the
+//!   sync is refused.
+//!
 //! While the position is unknown, slews, syncs, parking, going home and
 //! starting tracking are refused. Aborting, stopping tracking and guide
-//! pulses are allowed. A home search ([`Mount::search_home`]) makes the
-//! position known; setting home by hand ([`Mount::set_home_here`]), or
-//! confirming the position after the mount's own homing or a plate solve
-//! ([`Mount::confirm_position`]), makes it assumed again.
+//! pulses are allowed. A home search ([`Mount::search_home`]) that the
+//! driver reports finished makes the position known; setting home by hand
+//! ([`Mount::set_home_here`]), or confirming the position after the
+//! mount's own homing or a plate solve ([`Mount::confirm_position`]),
+//! makes it assumed again. Mounts with absolute encoders
+//! ([`Capabilities::absolute_encoders`]) are always known.
 //!
-//! What the check cannot see: a mount moved by hand while it stayed
-//! powered, or one power-cycled while at home after a home search (it
-//! stays known). State is saved at every status read, which the Alpaca
-//! server makes several times a second while a client is connected.
+//! What the check cannot see: a mount without auxiliary encoders moved by
+//! hand while it stayed powered, until a sync shows it; or one
+//! power-cycled while at home after a home search (it stays known). State
+//! is saved at every status read, which the Alpaca server makes several
+//! times a second while a client is connected.
 use crate::{
     Capabilities, Equatorial, GuideDirection, Identity, Mount, PositionState, Site, Status,
 };
@@ -38,6 +50,11 @@ use std::path::{Path, PathBuf};
 /// The refusal while the position is unknown.
 pub const UNKNOWN_POSITION: &str = "The mount's position is unknown: it lost its count away from home. Search for home, or put the mount at its home position by hand and set home";
 
+/// The furthest a sync may move the reported position. Homes set by eye
+/// and polar alignment leave a few degrees; more means the mount was
+/// moved without its count, or the plate solve is wrong.
+pub const SYNC_LIMIT_DEGREES: f64 = 10.0;
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 struct Saved {
@@ -47,19 +64,15 @@ struct Saved {
     driver: Value,
 }
 
-/// A home search under way, and whether the mount has been seen moving.
-#[derive(Debug, Clone, Copy, PartialEq)]
-struct Search {
-    moved: bool,
-}
-
 /// A mount whose position state is kept, and motion refused while it is
 /// unknown.
 pub struct Guarded {
     mount: Box<dyn Mount>,
     path: Option<PathBuf>,
     state: PositionState,
-    search: Option<Search>,
+    absolute: bool,
+    /// A home search under way, until the driver stops reporting it.
+    searching: bool,
     going_home: bool,
     at_home: bool,
     written: Option<Saved>,
@@ -105,7 +118,11 @@ impl Guarded {
             mount.restore(&s.driver);
         }
         let status = mount.status()?;
+        let absolute = mount.capabilities().absolute_encoders;
         let state = match &saved {
+            _ if absolute => PositionState::Known,
+            // the driver saw the axes moved without their count
+            _ if status.position_state == PositionState::Unknown => PositionState::Unknown,
             None => PositionState::Assumed,
             Some(s) => match mount.power_cycled() {
                 // a mount already unknown that reads "home" only counts from
@@ -123,7 +140,8 @@ impl Guarded {
             mount,
             path,
             state,
-            search: None,
+            absolute,
+            searching: false,
             going_home: false,
             at_home: status.at_home,
             written: None,
@@ -153,7 +171,7 @@ impl Guarded {
         let next = Saved {
             position_state: self.state,
             at_home: self.at_home,
-            homing: self.search.is_some() || self.going_home,
+            homing: self.searching || self.going_home,
             driver: self.mount.memory(),
         };
         if self.written.as_ref() == Some(&next) {
@@ -206,24 +224,24 @@ impl Mount for Guarded {
 
     fn status(&mut self) -> Result<Status> {
         let mut s = self.mount.status()?;
-        if let Some(search) = &mut self.search {
-            if s.slewing {
-                search.moved = true;
-            } else if s.at_home {
-                self.search = None;
+        if self.absolute {
+            self.state = PositionState::Known;
+        } else if s.position_state == PositionState::Unknown {
+            self.state = PositionState::Unknown;
+            self.searching = false;
+        } else if self.searching && !s.slewing {
+            // the driver says whether its search found home; one that
+            // stopped otherwise was aborted or failed, and proves nothing
+            self.searching = false;
+            if s.position_state == PositionState::Known {
                 self.state = PositionState::Known;
-            } else if search.moved {
-                // stopped short of home: aborted, or the search failed
-                self.search = None;
             }
         }
         if self.going_home && !s.slewing {
             self.going_home = false;
         }
         self.at_home = s.at_home;
-        if s.position_state != PositionState::Known {
-            s.position_state = self.state;
-        }
+        s.position_state = self.state;
         self.persist();
         Ok(s)
     }
@@ -235,7 +253,7 @@ impl Mount for Guarded {
     }
 
     fn abort(&mut self) -> Result<()> {
-        self.search = None;
+        self.searching = false;
         self.going_home = false;
         let r = self.mount.abort();
         self.persist();
@@ -257,6 +275,23 @@ impl Mount for Guarded {
 
     fn sync(&mut self, position: Equatorial) -> Result<()> {
         self.refuse_when_unknown()?;
+        if !self.absolute {
+            // read through the guard, so that a lost count the driver
+            // reports now is kept, and refused
+            let reported = self.status()?.position;
+            self.refuse_when_unknown()?;
+            let off = reported.separation(position);
+            if off > SYNC_LIMIT_DEGREES {
+                self.state = PositionState::Unknown;
+                self.persist();
+                bail!(
+                    "The sync is {off:.1} degrees from where the mount says it points, more than \
+                     the {SYNC_LIMIT_DEGREES} a sync may correct: the mount was moved without its \
+                     count, or the plate solve is wrong. The position is now unknown: search for \
+                     home, set home, or confirm the position"
+                );
+            }
+        }
         let r = self.mount.sync(position);
         self.then_persist(r)
     }
@@ -288,14 +323,14 @@ impl Mount for Guarded {
 
     fn search_home(&mut self) -> Result<()> {
         self.mount.search_home()?;
-        self.search = Some(Search { moved: false });
+        self.searching = true;
         self.persist();
         Ok(())
     }
 
     fn set_home_here(&mut self) -> Result<()> {
         self.mount.set_home_here()?;
-        self.search = None;
+        self.searching = false;
         self.state = PositionState::Assumed;
         self.at_home = true;
         self.persist();
@@ -345,6 +380,8 @@ mod tests {
         slewing: bool,
         cycled: Option<bool>,
         absolute: bool,
+        /// What the driver reports, when it knows better than assumed.
+        reports: Option<PositionState>,
         memory: Value,
         restored: Value,
         slews: u32,
@@ -359,16 +396,24 @@ mod tests {
             &self.1
         }
         fn capabilities(&self) -> Capabilities {
-            Capabilities::default()
+            Capabilities {
+                absolute_encoders: self.0.lock().unwrap().absolute,
+                ..Capabilities::default()
+            }
         }
         fn status(&mut self) -> Result<Status> {
-            let f = self.0.lock().unwrap();
+            let mut f = self.0.lock().unwrap();
+            // a lost count is reported once, as the drivers do
+            let reported = match f.reports {
+                Some(PositionState::Unknown) => f.reports.take(),
+                r => r,
+            };
             Ok(Status {
                 position: Equatorial::new(1.0, 2.0)?,
                 position_state: if f.absolute {
                     PositionState::Known
                 } else {
-                    PositionState::Assumed
+                    reported.unwrap_or(PositionState::Assumed)
                 },
                 pier_side: Some(PierSide::East),
                 tracking: false,
@@ -437,6 +482,11 @@ mod tests {
 
     fn target() -> Equatorial {
         Equatorial::new(5.0, 20.0).unwrap()
+    }
+
+    /// Close to where the fake mount points, for syncs.
+    fn near() -> Equatorial {
+        Equatorial::new(1.1, 3.0).unwrap()
     }
 
     fn refused(r: Result<()>) {
@@ -524,6 +574,9 @@ mod tests {
         g.search_home().unwrap();
         assert!(f.lock().unwrap().searched);
         assert_eq!(g.status().unwrap().position_state, PositionState::Unknown);
+        // still searching: whatever the driver says, nothing yet
+        f.lock().unwrap().reports = Some(PositionState::Known);
+        assert_eq!(g.status().unwrap().position_state, PositionState::Unknown);
         {
             let mut f = f.lock().unwrap();
             f.slewing = false;
@@ -565,7 +618,7 @@ mod tests {
         g.slew(target()).unwrap();
         g.status().unwrap();
         f.lock().unwrap().memory = json!({"offset": [0.5, 1.0]});
-        g.sync(target()).unwrap();
+        g.sync(near()).unwrap();
         drop(g);
 
         let (f, m) = fake(Fake::default());
@@ -677,12 +730,63 @@ mod tests {
     }
 
     #[test]
+    fn a_driver_that_reports_the_count_lost_makes_it_unknown() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mount.state.json");
+        let (f, m) = fake(Fake::default());
+        let mut g = Guarded::open(m, Some(path.clone())).unwrap();
+        g.slew(target()).unwrap();
+        // moved by hand: the driver says so once
+        f.lock().unwrap().reports = Some(PositionState::Unknown);
+        assert_eq!(g.status().unwrap().position_state, PositionState::Unknown);
+        assert_eq!(g.status().unwrap().position_state, PositionState::Unknown);
+        refused(g.slew(target()));
+        drop(g);
+        let (_, m) = fake(Fake::default());
+        let mut g = Guarded::open(m, Some(path)).unwrap();
+        assert_eq!(g.status().unwrap().position_state, PositionState::Unknown);
+        g.confirm_position().unwrap();
+        assert_eq!(g.status().unwrap().position_state, PositionState::Assumed);
+    }
+
+    #[test]
+    fn a_sync_far_from_the_reported_position_is_refused_and_loses_it() {
+        let (_, m) = fake(Fake::default());
+        let mut g = Guarded::open(m, None).unwrap();
+        g.sync(near()).unwrap();
+        assert_eq!(g.position_state(), PositionState::Assumed);
+        let e = g.sync(target()).unwrap_err().to_string();
+        assert!(
+            e.contains("degrees from where the mount says it points"),
+            "{e}"
+        );
+        assert_eq!(g.position_state(), PositionState::Unknown);
+        refused(g.slew(target()));
+        refused(g.sync(near()));
+    }
+
+    #[test]
+    fn a_sync_does_not_hide_a_lost_count() {
+        let (f, m) = fake(Fake::default());
+        let mut g = Guarded::open(m, None).unwrap();
+        f.lock().unwrap().reports = Some(PositionState::Unknown);
+        refused(g.sync(near()));
+        assert_eq!(g.status().unwrap().position_state, PositionState::Unknown);
+    }
+
+    #[test]
     fn absolute_encoders_are_always_known() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mount.state.json");
+        std::fs::write(&path, b"{not json").unwrap();
         let (_, m) = fake(Fake {
             absolute: true,
             ..Fake::default()
         });
-        let mut g = Guarded::open(m, None).unwrap();
+        let mut g = Guarded::open(m, Some(path)).unwrap();
+        assert_eq!(g.status().unwrap().position_state, PositionState::Known);
+        // a far sync corrects the model, not a lost count
+        g.sync(target()).unwrap();
         assert_eq!(g.status().unwrap().position_state, PositionState::Known);
     }
 

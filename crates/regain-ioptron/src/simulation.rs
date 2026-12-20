@@ -4,10 +4,18 @@ use regain_mount::lx200::{Exchange, Reply, check_command};
 use regain_mount::sim::SimMount;
 use regain_mount::{Equatorial, GuideDirection, PierSide, Site};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 pub struct Simulation {
     pub mount: SimMount,
+    /// The `:MountInfo#` model code.
+    pub code: String,
+    /// `:MSH#` answers only when the search ends, as one field report has
+    /// it; the byte then comes ahead of the next reply.
+    pub late_search_reply: bool,
+    late: Option<String>,
+    /// A home search runs its axes off and back until then.
+    search_until: Option<Instant>,
     target: (Option<f64>, Option<f64>),
     /// Commands received, for tests.
     pub log: Vec<String>,
@@ -24,6 +32,10 @@ pub fn new() -> Simulation {
     mount.slew_rate = 30.0;
     Simulation {
         mount,
+        code: "0040".into(),
+        late_search_reply: false,
+        late: None,
+        search_until: None,
         target: (None, None),
         log: Vec::new(),
     }
@@ -37,18 +49,31 @@ fn number(s: &str) -> Result<f64> {
     Ok(s.parse()?)
 }
 
+/// How long the simulated home search runs its axes.
+const SEARCH_TIME: Duration = Duration::from_millis(800);
+
 impl Simulation {
+    fn busy(&self) -> bool {
+        self.search_until.is_some() || self.mount.slewing()
+    }
+
     fn answer(&mut self, body: &str, now: Instant) -> Result<String> {
         let m = &mut self.mount;
         m.update(now);
+        // the sensors are found where the simulation already thinks home is
+        if self.search_until.is_some_and(|t| now >= t) {
+            self.search_until = None;
+            m.home(now)?;
+        }
+        let searching = self.search_until.is_some();
         let flag = |r: Result<()>| -> String { if r.is_ok() { "1" } else { "0" }.into() };
         Ok(match body {
-            "MountInfo" => "0040".into(),
+            "MountInfo" => self.code.clone(),
             "FW1" => "210105210105#".into(),
             "GLS" => {
                 let system = if m.parked {
                     6
-                } else if m.slewing() {
+                } else if searching || m.slewing() {
                     2
                 } else if m.tracking {
                     1
@@ -96,6 +121,7 @@ impl Simulation {
                 flag(m.sync(target, now))
             }
             "Q" => {
+                self.search_until = None;
                 m.abort(now);
                 "1".into()
             }
@@ -106,8 +132,12 @@ impl Simulation {
                 "1".into()
             }
             "MH" => flag(m.home(now)),
-            // the simulation's home sensors are where it already thinks home is
-            "MSH" => flag(m.home(now)),
+            "MSH" if m.parked => "0".into(),
+            "MSH" => {
+                m.set_tracking(false, now)?;
+                self.search_until = Some(now + SEARCH_TIME);
+                "1".into()
+            }
             "SZP" => {
                 m.set_home_here(now);
                 "1".into()
@@ -165,6 +195,9 @@ impl Exchange for Shared {
     fn read_hash(&mut self) -> Result<String> {
         self.0.lock().unwrap().read_hash()
     }
+    fn exchange_late(&mut self, command: &str) -> Result<Option<String>> {
+        self.0.lock().unwrap().exchange_late(command)
+    }
 }
 
 impl Exchange for Simulation {
@@ -172,12 +205,28 @@ impl Exchange for Simulation {
         check_command(command)?;
         self.log.push(command.to_owned());
         let full = self.answer(&command[1..command.len() - 1], Instant::now())?;
-        Ok(match reply {
+        let mut r = match reply {
             Reply::None => String::new(),
             Reply::Byte => full.chars().next().map(String::from).unwrap_or_default(),
             Reply::Count(n) => full.get(..n).unwrap_or_default().to_owned(),
             Reply::Hash => full.strip_suffix('#').unwrap_or_default().to_owned(),
-        })
+        };
+        // a late search reply comes once the search has ended
+        if reply != Reply::None
+            && !self.busy()
+            && let Some(late) = self.late.take()
+        {
+            r.insert_str(0, &late);
+        }
+        Ok(r)
+    }
+    fn exchange_late(&mut self, command: &str) -> Result<Option<String>> {
+        if !self.late_search_reply {
+            return self.exchange(command, Reply::Byte).map(Some);
+        }
+        let r = self.exchange(command, Reply::Byte)?;
+        self.late = Some(r);
+        Ok(None)
     }
     fn read_hash(&mut self) -> Result<String> {
         bail!("Serial response timed out")

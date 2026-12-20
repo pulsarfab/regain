@@ -51,6 +51,18 @@ impl Equatorial {
             dec_degrees,
         })
     }
+
+    /// The angle between two positions on the sky, in degrees.
+    pub fn separation(self, other: Self) -> f64 {
+        let (a, b) = (
+            self.dec_degrees.to_radians(),
+            other.dec_degrees.to_radians(),
+        );
+        let dra = ((self.ra_hours - other.ra_hours) * 15.0).to_radians();
+        // haversine, which stays accurate for small angles
+        let h = ((b - a) / 2.0).sin().powi(2) + a.cos() * b.cos() * (dra / 2.0).sin().powi(2);
+        (2.0 * h.sqrt().min(1.0).asin()).to_degrees()
+    }
 }
 
 /// The observing site, as the mount uses it for its pointing model.
@@ -176,6 +188,8 @@ pub struct Capabilities {
     /// Takes the mount's present position as home, for a mount put at
     /// home by hand.
     pub set_home: bool,
+    /// The axes carry absolute encoders: the position is always known.
+    pub absolute_encoders: bool,
     pub sync: bool,
     pub pulse_guide: bool,
     pub set_guide_rate: bool,
@@ -225,7 +239,9 @@ pub trait Mount: Send {
         bail!("This mount cannot find home")
     }
     /// Searches for home with the mount's home sensors, which sets its
-    /// position. Poll [`Mount::status`] until it is at home.
+    /// position. Poll [`Mount::status`]: it reports slewing while the
+    /// search runs, and a [`PositionState::Known`] position once it has
+    /// found home.
     fn search_home(&mut self) -> Result<()> {
         bail!("This mount has no home sensors to search with")
     }

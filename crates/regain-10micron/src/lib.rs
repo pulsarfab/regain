@@ -205,6 +205,7 @@ impl<E: Exchange> Mount for GmMount<E> {
             home: false,
             home_search: false,
             set_home: false,
+            absolute_encoders: true,
             sync: true,
             pulse_guide: true,
             set_guide_rate: false,

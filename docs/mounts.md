@@ -9,8 +9,8 @@ and safety checks. These drivers add none beyond what the mount firmware enforce
 | Mount | Crate | Connection | Notes |
 | --- | --- | --- | --- |
 | ZWO AM3, AM5, AM5N | `regain-zwo` (`mount` feature) | USB serial, 9600 baud | Park goes to the home position with tracking off, as INDI does. The parked state is held by the driver and kept between sessions. No home search. |
-| iOptron CEM26, GEM28, CEM40, GEM45, CEM60, CEM70, CEM120 and EC versions, HEM series | `regain-ioptron` | USB serial, 115200 baud (older mounts 9600) | Command language V3. Home is the zero position: `:MH#` goes there, `:SZP#` sets it, and `:MSH#` searches for it with home sensors on the models INDI lists (CEM, GEM45, HAE, HAZ, HEM). |
-| Sky-Watcher EQ6-R, HEQ5, EQ8, AZ-EQ6 (EQ mode) and family | `regain-skywatcher` | EQMOD cable or USB, 9600 baud (USB mounts 115200) | The driver converts encoder steps to sky coordinates, runs slews and times guide pulses. It needs `--site`. It tells when the controller has lost power. No home search yet (the EQ8 and AZ-EQ series have index sensors). |
+| iOptron CEM26, GEM28, CEM40, GEM45, CEM60, CEM70, CEM120 and EC versions, HEM series | `regain-ioptron` | USB serial, 115200 baud (older mounts 9600) | Command language V3. Home is the zero position: `:MH#` goes there, `:SZP#` sets it, and `:MSH#` searches for it with the zero position sensors of the CEM40, GEM45, CEM60, CEM70, CEM120, HEM and HAE series. The CEM26 and GEM28 have none, by iOptron's manuals. |
+| Sky-Watcher EQ6-R, HEQ5, EQ8, AZ-EQ6 (EQ mode) and family | `regain-skywatcher` | EQMOD cable or USB, 9600 baud (USB mounts 115200) | The driver converts encoder steps to sky coordinates, runs slews and times guide pulses. It needs `--site`. It tells when the controller has lost power. Controllers that report home sensors (EQ8, AZ-EQ6, AZ-EQ5) search for home with them; those with auxiliary encoders show a move by hand. |
 | 10Micron GM1000HPS to GM4000HPS | `regain-10micron` | TCP port 3490, or serial | Firmware 2.14.9 or newer; older firmware is refused on connect. Absolute encoders: the position is always known. The mount's clock, limits and model are its own. The driver sets the site. To run beside another program that holds port 3490, connect to the second command port: `--tcp HOST:3492`. |
 
 ## Knowing where the mount is
@@ -26,9 +26,9 @@ Each status therefore carries `position_state`:
 
 | `position_state` | Meaning |
 | --- | --- |
-| `known` | Measured: absolute encoders (10Micron), or a home-sensor search since power-on (iOptron) |
+| `known` | Measured: absolute encoders (10Micron), or a home-sensor search since power-on (iOptron, Sky-Watcher EQ8 and AZ-EQ) |
 | `assumed` | Counted from the power-on position, taken as home. Right if the mount was at home when it powered on. |
-| `unknown` | The mount lost its count away from home. Slews, syncs, park, going home and starting tracking are refused. Aborting, stopping tracking and guide pulses still work. |
+| `unknown` | The count is wrong: lost away from home, an axis moved by hand, or a sync far off. Slews, syncs, park, going home and starting tracking are refused. Aborting, stopping tracking and guide pulses still work. |
 
 The worker keeps, in its `--state` file, the position state, whether the mount
 was last seen at home or on its way there, and what the driver itself must keep
@@ -47,10 +47,39 @@ worker starts:
 - Otherwise the saved state stands, so an unknown position stays unknown
   across restarts until it is dealt with.
 
+While the mount runs, the position also becomes unknown:
+
+- **Moved by hand**: Sky-Watcher controllers with auxiliary encoders (EQ8,
+  AZ-EQ6, AZ-EQ5) have encoders on the axes themselves, which turn when an
+  axis is turned with its clutch open; the motor count does not. The driver
+  compares the two at every status read, and more than 2 degrees of
+  disagreement is a move by hand. The encoders' scale is learned from the
+  first move of 5 degrees or more, and kept. The last readings are kept in
+  the state file, so a move while no driver ran is seen at the next start.
+- **A sync far off**: a sync, from a plate solve say, more than 10 degrees
+  from where the mount says it points is refused. Either the mount moved
+  without its count or the solve is wrong; regain cannot tell which, so the
+  position becomes unknown. 10Micron syncs are not checked: they correct its
+  pointing model, not a count.
+
 To recover from `unknown`:
 
-- **Search for home** where the mount has home sensors (iOptron): the
-  position becomes `known`. ASCOM's FindHome does this.
+- **Search for home** where the mount has home sensors (iOptron, Sky-Watcher
+  EQ8 and AZ-EQ): the position becomes `known`. ASCOM's FindHome does this.
+  - The iOptron runs its own search (`:MSH#`), about 20 seconds. The driver
+    waits for it to move and stop at zero; it allows for the reply coming
+    only at the end, as one field report has it.
+  - The Sky-Watcher driver runs the search, one axis then the other, as
+    Green Swamp Server's auto-home does: it reads from the indexer which side
+    of the sensor the axis is on, moves toward it 5 degrees at a time until
+    it trips (at most 100 degrees), backs off 3 degrees and crosses it again
+    the same way, and if the two trips agree within 0.2 degrees, counts the
+    axis from there. Then both axes go home. The sensors must be at the home
+    position: counterweight down, telescope at the pole.
+  - A search that fails (no sensor in range, the mount not moving, or too
+    long) stops the mount, leaves the position as it was, and reports why in
+    the status `fault` for 30 seconds, or until the next command. Over
+    Alpaca, FindHome fails with that reason.
 - **Set home by hand**: put the mount at its home position (counterweight
   down, telescope at the pole), then send `set_home` (Alpaca: the
   `Regain.Mount.SetHome` action). The position becomes `assumed`. Sky-Watcher
@@ -61,10 +90,10 @@ To recover from `unknown`:
   `confirm_position` (Alpaca: the `Regain.Mount.ConfirmPosition` action).
   The position becomes `assumed`. Every mount supports it.
 
-What the check cannot see: a mount moved by hand while it stayed powered, or a
-power cut before the state was saved. The worker saves the state at every
-status read and every command that moves the mount, so it is at most one
-status read behind.
+What the checks cannot see: a mount without auxiliary encoders moved by hand
+while it stayed powered, until a sync shows it, and a power cut before the
+state was saved. The worker saves the state at every status read and every
+command that moves the mount, so it is at most one status read behind.
 
 ## Use them from NINA, ASCOM and Alpaca clients
 
@@ -129,7 +158,7 @@ one JSON request per line on stdin and answers each with
 | Request | Result |
 | --- | --- |
 | `{"command":"identity"}` | `{"model","firmware"}` |
-| `{"command":"capabilities"}` | Which of park, unpark, home, home_search, set_home, sync, pulse_guide, set_guide_rate, set_site, set_time this mount supports |
+| `{"command":"capabilities"}` | Which of park, unpark, home, home_search, set_home, sync, pulse_guide, set_guide_rate, set_site, set_time this mount supports, and absolute_encoders |
 | `{"command":"status"}` | `position {ra_hours, dec_degrees}`, `position_state` (known, assumed or unknown), `pier_side` (ASCOM's east or west), `tracking`, `slewing`, `parked`, `at_home`, `pulse_guiding`, `guide_rate`, `fault` |
 | `{"command":"slew","ra_hours":5.5,"dec_degrees":22}` | Starts a slew; poll `status` for `slewing: false`. Mounts start tracking when the slew ends. |
 | `{"command":"sync","ra_hours":5.5,"dec_degrees":22}` | |
@@ -172,8 +201,10 @@ starts as it ends. Guide pulses change the RA rate by
 the guide rate, or run the Dec axis at it, for the pulse's length. Sync is an
 offset in the driver. Park returns to the power-on position. Both are kept in
 the worker's state file; the offset is dropped when the controller has lost
-power. Setting home writes the power-on count back into both axes. The
-southern hemisphere mirrors the tracking direction and the declination.
+power. Setting home writes the power-on count back into both axes, and a
+home search writes it at the sensors. The southern hemisphere mirrors the
+tracking direction and the declination. Older controllers refuse the feature
+inquiry (`q`); the driver takes that as no sensors and no auxiliary encoders.
 
 ## Sources
 
@@ -184,4 +215,9 @@ protocol module (MIT, written against 10Micron's protocol 2.15.8 and tested
 on firmware 3.2.5 and 3.4); it agrees on every command both use, and its
 Gstat tables were not used because they disagree with each other. They were read for behaviour only: no code is taken from them.
 Behaviour that differs between firmware versions follows INDI's current
-drivers.
+drivers. Which iOptron models have zero position sensors follows iOptron's
+instruction manuals and quick start guides (the "Search Zero Position"
+menu); the late `:MSH#` reply was reported in AlpacaBridge issue 2420. The
+Sky-Watcher feature inquiry, home indexer and auxiliary encoder commands, and
+the home search's steps, follow Green Swamp Server (GPL-3, read for
+behaviour only).

@@ -1,7 +1,14 @@
 //! A simulated Sky-Watcher motor controller (an EQ6-R Pro's gearing),
 //! answering at the level of the protocol: encoders, goto and tracking
 //! motion, and the controller's refusals.
-use crate::protocol::{Motor, ZERO, check, hex24, parse24};
+//!
+//! It keeps apart where each axis is and what its count says, which differ
+//! after a power cut away from home or a move by hand. With
+//! [`Simulation::features`] set it has an EQ8's home sensors, at the true
+//! home, and auxiliary encoders, which follow the axis itself.
+use crate::protocol::{
+    INQUIRE_FEATURES, Motor, READ_INDEX, RESET_INDEX, ZERO, check, hex24, parse24,
+};
 use anyhow::{Result, bail};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -24,7 +31,16 @@ pub struct Simulation {
     pub timer: u32,
     /// Goto speed in degrees per second.
     pub goto_speed: f64,
+    /// The feature nibble `q` reports: 4 home sensors, 1 auxiliary
+    /// encoders. Zero, as on an EQ6-R, refuses `q`, `W` and `d`.
+    pub features: u8,
+    /// Auxiliary encoder ticks per motor step.
+    pub aux_ratio: f64,
     axes: [Axis; 2],
+    /// Where each axis is, less its count, in steps.
+    offset: [f64; 2],
+    /// The count at which each home sensor tripped since its reset.
+    tripped: [Option<u32>; 2],
     initialized: bool,
     last: Instant,
 }
@@ -45,7 +61,11 @@ pub fn new() -> Simulation {
         cpr: 9_024_000,
         timer: 64_935,
         goto_speed: 30.0,
+        features: 0,
+        aux_ratio: 0.25,
         axes: [axis.clone(), axis],
+        offset: [0.0; 2],
+        tripped: [None; 2],
         initialized: false,
         last: Instant::now(),
     }
@@ -56,13 +76,27 @@ impl Simulation {
     /// at the power-on value wherever the mount stands, and the
     /// controller waits to be initialized.
     pub fn power_cycle(&mut self) {
-        for a in &mut self.axes {
+        for (a, offset) in self.axes.iter_mut().zip(&mut self.offset) {
+            *offset += a.position - f64::from(ZERO);
             a.position = f64::from(ZERO);
             a.running = false;
             a.tracking_mode = false;
             a.remaining = 0.0;
         }
+        self.tripped = [None; 2];
         self.initialized = false;
+    }
+
+    /// Turns an axis by hand with its clutch open: the axis moves, its
+    /// count does not.
+    pub fn move_by_hand(&mut self, axis: u8, degrees: f64) {
+        self.offset[usize::from(axis - 1)] += degrees * f64::from(self.cpr) / 360.0;
+    }
+
+    /// How far an axis is from its true home, in degrees.
+    pub fn from_home(&self, axis: u8) -> f64 {
+        let i = usize::from(axis - 1);
+        (self.axes[i].position + self.offset[i] - f64::from(ZERO)) * 360.0 / f64::from(self.cpr)
     }
 
     fn update(&mut self, now: Instant) {
@@ -70,10 +104,12 @@ impl Simulation {
         self.last = now;
         let goto = self.goto_speed * f64::from(self.cpr) / 360.0;
         let timer = f64::from(self.timer);
-        for a in &mut self.axes {
+        let home = f64::from(ZERO);
+        for (i, a) in self.axes.iter_mut().enumerate() {
             if !a.running {
                 continue;
             }
+            let before = a.position;
             let sign = if a.reverse { -1.0 } else { 1.0 };
             if a.tracking_mode {
                 if a.period > 0 {
@@ -90,7 +126,47 @@ impl Simulation {
                     a.remaining -= step;
                 }
             }
+            // the sensor trips where the axis passes its true home
+            let (from, to) = (before + self.offset[i], a.position + self.offset[i]);
+            if self.features & 4 != 0
+                && self.tripped[i].is_none()
+                && from != to
+                && (from - home) * (to - home) <= 0.0
+            {
+                self.tripped[i] = Some((home - self.offset[i]).round() as u32);
+            }
         }
+    }
+
+    /// The `q`, `W` and `d` commands of controllers with features.
+    fn feature(&mut self, command: char, i: usize, data: &str) -> Result<String> {
+        let refused = || bail!("The motor controller refused the command: unknown command (!0)");
+        if self.features == 0 {
+            return refused();
+        }
+        let physical = self.axes[i].position + self.offset[i];
+        Ok(match command {
+            'q' => match parse24(data) {
+                Ok(INQUIRE_FEATURES) => format!("0{:X}0000", self.features),
+                Ok(READ_INDEX) => match self.tripped[i] {
+                    Some(count) => hex24(count),
+                    None if physical < f64::from(ZERO) => hex24(0),
+                    None => hex24(0xFF_FFFF),
+                },
+                _ => return refused(),
+            },
+            'W' => {
+                if parse24(data).ok() == Some(RESET_INDEX) {
+                    self.tripped[i] = None;
+                }
+                String::new()
+            }
+            'd' if self.features & 1 != 0 => {
+                let ticks = (physical * self.aux_ratio + 1234.0).round();
+                hex24(ticks.rem_euclid(16_777_216.0) as u32)
+            }
+            _ => return refused(),
+        })
     }
 }
 
@@ -112,6 +188,11 @@ impl Motor for Simulation {
         if axis == 3 {
             bail!("The motor controller refused the command: unknown command (!0)");
         }
+        let i = usize::from(axis - 1);
+        if matches!(command, 'q' | 'W' | 'd') {
+            return self.feature(command, i, data);
+        }
+        let offset = &mut self.offset[i];
         let refuse = |code: &str| -> Result<String> {
             bail!(
                 "The motor controller refused the command: {} (!{code})",
@@ -167,7 +248,10 @@ impl Motor for Simulation {
                 if a.running {
                     return refuse("2");
                 }
-                a.position = f64::from(parse24(data)?);
+                // a new count for the same place
+                let count = f64::from(parse24(data)?);
+                *offset += a.position - count;
+                a.position = count;
                 String::new()
             }
             'I' => {

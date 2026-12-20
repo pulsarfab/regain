@@ -11,9 +11,17 @@
 //!
 //! The axes start where the mount was powered on: the home position, with
 //! the counterweight down and the telescope at the pole. Sync is an offset
-//! held by this driver, and park returns to the power-on position; both
-//! are lost when the driver disconnects. Pulse guiding blocks for the
-//! pulse.
+//! held by this driver, and park returns to the power-on position. Pulse
+//! guiding blocks for the pulse.
+//!
+//! Controllers that answer the feature inquiry (`q`: the EQ8, AZ-EQ6 and
+//! AZ-EQ5) may have home index sensors and auxiliary encoders. With the
+//! sensors, a home search finds each axis's sensor, crosses it a second
+//! time the same way to check it, and counts the axis from it: the
+//! position becomes known. The auxiliary encoders turn with the axes
+//! themselves, so comparing them with the motor count shows an axis moved
+//! by hand with its clutch open; the position is then reported lost.
+//! Their scale is learned from the first long move.
 use anyhow::{Context, Result, bail, ensure};
 use regain_mount::{
     Capabilities, Equatorial, GuideDirection, Identity, Mount, PierSide, PositionState, Site,
@@ -27,7 +35,10 @@ pub mod simulation;
 pub mod wire;
 pub mod worker;
 
-use protocol::{DEC, Motor, RA, ZERO, hex24, parse_status, parse24};
+use protocol::{
+    DEC, Features, INQUIRE_FEATURES, Index, Motor, RA, READ_INDEX, RESET_INDEX, ZERO, hex24,
+    parse_features, parse_index, parse_status, parse24,
+};
 
 /// The EQMOD cable rate; mounts with a built-in USB port use 115200.
 pub const BAUD: u32 = 9600;
@@ -40,6 +51,24 @@ const SLEW_TOLERANCE: f64 = 1.0 / 3600.0;
 /// The longest a corrective goto is waited for before tracking starts;
 /// a longer one is left to the polls.
 const CORRECTION_WAIT: Duration = Duration::from_secs(3);
+
+/// Degrees per goto while looking for a home sensor.
+const SEARCH_STEP: f64 = 5.0;
+/// Degrees backed off past a sensor before crossing it again.
+const SEARCH_BACK: f64 = 3.0;
+/// The furthest an axis is moved looking for its sensor, as Green Swamp
+/// Server's default.
+const SEARCH_RANGE: f64 = 100.0;
+/// How closely the two crossings of a sensor must agree, in degrees.
+const SENSOR_AGREE: f64 = 0.2;
+const SEARCH_TIMEOUT: Duration = Duration::from_secs(300);
+/// How long a failed search's reason is reported in the status.
+const FAILURE_SHOWN: Duration = Duration::from_secs(30);
+/// Disagreement between an auxiliary encoder and the motor count, in
+/// degrees, that means the axis was moved by hand. Backlash is well under.
+const HAND_MOVE_DEGREES: f64 = 2.0;
+/// The move over which an auxiliary encoder's scale is learned.
+const AUX_CALIBRATION_DEGREES: f64 = 5.0;
 
 /// Mechanical axis angles in degrees: zero is the power-on home position.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -113,6 +142,47 @@ struct Slewing {
     checking: bool,
 }
 
+/// Where a home search stands on its axis. `dir` is the way home lies, in
+/// counts (+1 or -1).
+#[derive(Debug, Clone, Copy)]
+enum Phase {
+    /// Reset the indexer and read which way home lies.
+    Start { restarts: u8 },
+    /// Stepping toward the sensor.
+    Seek { dir: f64, travelled: f64 },
+    /// Backed off past the sensor, to cross it again the same way.
+    Back { dir: f64, trip: u32 },
+    /// Crossed again: the two trips are compared.
+    Cross { trip: u32 },
+    /// Both axes counted from their sensors; going home.
+    Home,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Search {
+    axis: u8,
+    phase: Phase,
+    started: Instant,
+}
+
+/// One auxiliary encoder against its motor count.
+#[derive(Debug, Clone, Copy, Default)]
+struct Aux {
+    /// Encoder ticks per motor step, once learned.
+    ratio: Option<f64>,
+    /// The encoder does not follow the axis (reads constant): not used.
+    unusable: bool,
+    /// Encoder and count where learning the ratio began.
+    learning: Option<(f64, f64)>,
+    /// Encoder and count at the last check.
+    last: Option<(f64, f64)>,
+}
+
+/// The difference of two 24-bit readings, across their wrap.
+fn wrapped(a: f64, b: f64) -> f64 {
+    (a - b + 8_388_608.0).rem_euclid(16_777_216.0) - 8_388_608.0
+}
+
 pub struct SkyWatcher<M: Motor> {
     motor: M,
     fault: Option<String>,
@@ -131,6 +201,16 @@ pub struct SkyWatcher<M: Motor> {
     /// it powered on since the last session, and counts from where it
     /// stood then.
     power_cycled: bool,
+    features: Features,
+    search: Option<Search>,
+    /// A home search found home in this session.
+    homed: bool,
+    /// Why the last home search failed, and when.
+    failed: Option<(String, Instant)>,
+    aux: [Aux; 2],
+    /// The auxiliary encoders saw an axis moved without its count; reported
+    /// once.
+    lost: bool,
 }
 
 impl<M: Motor> SkyWatcher<M> {
@@ -160,6 +240,12 @@ impl<M: Motor> SkyWatcher<M> {
             parked: false,
             pulse_until: None,
             power_cycled: true,
+            features: Features::default(),
+            search: None,
+            homed: false,
+            failed: None,
+            aux: [Aux::default(); 2],
+            lost: false,
         };
         let version = m.cmd('e', RA, "")?;
         ensure!(
@@ -193,6 +279,17 @@ impl<M: Motor> SkyWatcher<M> {
         m.power_cycled = !before.iter().all(|s| s.initialized);
         m.cmd('F', RA, "")?;
         m.cmd('F', DEC, "")?;
+        // older controllers refuse the inquiry, which is no fault
+        let mut features = [Features::default(); 2];
+        for (f, axis) in features.iter_mut().zip([RA, DEC]) {
+            if let Ok(reply) = m.motor.talk('q', axis, &hex24(INQUIRE_FEATURES)) {
+                *f = parse_features(&reply).unwrap_or_default();
+            }
+        }
+        m.features = Features {
+            home_sensors: features.iter().all(|f| f.home_sensors),
+            aux_encoders: features.iter().all(|f| f.aux_encoders),
+        };
         if !m.power_cycled {
             for (axis, s) in [RA, DEC].into_iter().zip(before) {
                 if s.running && !s.tracking_mode {
@@ -237,6 +334,15 @@ impl<M: Motor> SkyWatcher<M> {
         Ok((f64::from(steps) - f64::from(ZERO)) * 360.0 / f64::from(self.cpr[Self::index(axis)]))
     }
 
+    fn count(&mut self, axis: u8) -> Result<f64> {
+        Ok(f64::from(parse24(&self.cmd('j', axis, "")?)?))
+    }
+
+    /// Degrees as counts on an axis.
+    fn counts(&self, axis: u8, degrees: f64) -> f64 {
+        degrees * f64::from(self.cpr[Self::index(axis)]) / 360.0
+    }
+
     fn axes(&mut self) -> Result<Axes> {
         Ok(Axes {
             ra: self.angle(RA)?,
@@ -276,10 +382,14 @@ impl<M: Motor> SkyWatcher<M> {
     }
 
     fn goto_axis(&mut self, axis: u8, degrees: f64) -> Result<()> {
+        let target = f64::from(ZERO) + self.counts(axis, degrees);
+        self.goto_count(axis, target)
+    }
+
+    fn goto_count(&mut self, axis: u8, target: f64) -> Result<()> {
         self.stop_axis(axis, false)?;
-        let cpr = f64::from(self.cpr[Self::index(axis)]);
         let now = parse24(&self.cmd('j', axis, "")?)?;
-        let target = (f64::from(ZERO) + degrees * cpr / 360.0).round();
+        let target = target.round();
         ensure!(
             (0.0..16_777_216.0).contains(&target),
             "Axis target out of range"
@@ -350,7 +460,205 @@ impl<M: Motor> SkyWatcher<M> {
     }
 
     fn refuse_when_slewing(&self) -> Result<()> {
+        self.refuse_when_searching()?;
         ensure!(self.slew.is_none(), "The mount is slewing");
+        Ok(())
+    }
+
+    fn refuse_when_searching(&self) -> Result<()> {
+        ensure!(
+            self.search.is_none(),
+            "A home search is under way; abort it first"
+        );
+        Ok(())
+    }
+
+    fn read_index(&mut self, axis: u8) -> Result<Index> {
+        parse_index(&self.cmd('q', axis, &hex24(READ_INDEX))?)
+    }
+
+    fn reset_index(&mut self, axis: u8) -> Result<Index> {
+        self.cmd('W', axis, &hex24(RESET_INDEX))?;
+        self.read_index(axis)
+    }
+
+    /// The way home lies from an untripped indexer.
+    fn way_home(index: Index) -> Option<f64> {
+        match index {
+            Index::Below => Some(1.0),
+            Index::Above => Some(-1.0),
+            Index::Tripped(_) => None,
+        }
+    }
+
+    fn fail_search(&mut self, why: String) {
+        self.search = None;
+        self.failed = Some((why, Instant::now()));
+        let _ = self.motor.talk('K', RA, "");
+        let _ = self.motor.talk('K', DEC, "");
+    }
+
+    /// Advances a home search, one step per poll while the axes are
+    /// stopped. Each axis in turn: from the indexer's side reading, step
+    /// toward home until the sensor trips; back off past it and cross it
+    /// again the same way; if both trips agree, count the axis from there.
+    /// Then both axes go home.
+    fn advance_search(&mut self) -> Result<()> {
+        let Some(mut search) = self.search else {
+            return Ok(());
+        };
+        if search.started.elapsed() > SEARCH_TIMEOUT {
+            self.fail_search("The home search took too long and was stopped".into());
+            return Ok(());
+        }
+        if self.running(RA)? || self.running(DEC)? {
+            return Ok(());
+        }
+        let axis = search.axis;
+        let name = if axis == RA { "RA" } else { "Dec" };
+        let here = self.count(axis)?;
+        search.phase = match search.phase {
+            Phase::Start { restarts } => match Self::way_home(self.reset_index(axis)?) {
+                Some(dir) => {
+                    self.goto_count(axis, here + dir * self.counts(axis, SEARCH_STEP))?;
+                    Phase::Seek {
+                        dir,
+                        travelled: SEARCH_STEP,
+                    }
+                }
+                // tripped right after a reset: on the sensor; step off
+                None if restarts < 2 => {
+                    self.goto_count(axis, here + self.counts(axis, SEARCH_BACK))?;
+                    Phase::Start {
+                        restarts: restarts + 1,
+                    }
+                }
+                None => {
+                    self.fail_search(format!(
+                        "The {name} home sensor reads tripped wherever the axis stands"
+                    ));
+                    return Ok(());
+                }
+            },
+            Phase::Seek { dir, travelled } => match self.read_index(axis)? {
+                Index::Tripped(trip) => {
+                    let back = f64::from(trip) - dir * self.counts(axis, SEARCH_BACK);
+                    self.goto_count(axis, back)?;
+                    Phase::Back { dir, trip }
+                }
+                index if Self::way_home(index) != Some(dir) => {
+                    self.fail_search(format!(
+                        "The {name} axis passed home without its sensor tripping"
+                    ));
+                    return Ok(());
+                }
+                _ if travelled + SEARCH_STEP > SEARCH_RANGE => {
+                    self.fail_search(format!(
+                        "No {name} home sensor within {SEARCH_RANGE} degrees"
+                    ));
+                    return Ok(());
+                }
+                _ => {
+                    self.goto_count(axis, here + dir * self.counts(axis, SEARCH_STEP))?;
+                    Phase::Seek {
+                        dir,
+                        travelled: travelled + SEARCH_STEP,
+                    }
+                }
+            },
+            Phase::Back { dir, trip } => {
+                if Self::way_home(self.reset_index(axis)?) != Some(dir) {
+                    self.fail_search(format!(
+                        "The {name} axis did not come back past its home sensor"
+                    ));
+                    return Ok(());
+                }
+                let over = f64::from(trip) + dir * self.counts(axis, SEARCH_BACK);
+                self.goto_count(axis, over)?;
+                Phase::Cross { trip }
+            }
+            Phase::Cross { trip } => {
+                let Index::Tripped(again) = self.read_index(axis)? else {
+                    self.fail_search(format!(
+                        "The {name} home sensor did not trip on the second crossing"
+                    ));
+                    return Ok(());
+                };
+                let apart = (f64::from(again) - f64::from(trip)).abs() * 360.0
+                    / f64::from(self.cpr[Self::index(axis)]);
+                if apart > SENSOR_AGREE {
+                    self.fail_search(format!(
+                        "The {name} home sensor tripped {apart:.2} degrees apart on two crossings"
+                    ));
+                    return Ok(());
+                }
+                // the axis stands still: count it from the sensor, at home
+                let set = (here - f64::from(again) + f64::from(ZERO)).round();
+                ensure!(
+                    (0.0..16_777_216.0).contains(&set),
+                    "Axis count out of range"
+                );
+                self.cmd('E', axis, &hex24(set as u32))?;
+                self.aux[Self::index(axis)].last = None;
+                if axis == RA {
+                    search.axis = DEC;
+                    Phase::Start { restarts: 0 }
+                } else {
+                    self.goto_axis(RA, 0.0)?;
+                    self.goto_axis(DEC, 0.0)?;
+                    Phase::Home
+                }
+            }
+            Phase::Home => {
+                self.search = None;
+                self.homed = true;
+                self.offset = (0.0, 0.0);
+                return Ok(());
+            }
+        };
+        self.search = Some(search);
+        Ok(())
+    }
+
+    /// Compares each auxiliary encoder with its motor count. The scale is
+    /// learned over the first long move; after that, a disagreement of
+    /// more than [`HAND_MOVE_DEGREES`] since the last check means the axis
+    /// moved without its motor.
+    fn check_aux(&mut self) -> Result<()> {
+        if !self.features.aux_encoders {
+            return Ok(());
+        }
+        for axis in [RA, DEC] {
+            let i = Self::index(axis);
+            if self.aux[i].unusable {
+                continue;
+            }
+            let ticks = f64::from(parse24(&self.cmd('d', axis, "")?)?);
+            let count = self.count(axis)?;
+            let learn = self.counts(axis, AUX_CALIBRATION_DEGREES);
+            let x = &mut self.aux[i];
+            let Some(ratio) = x.ratio else {
+                let (t0, c0) = *x.learning.get_or_insert((ticks, count));
+                if (count - c0).abs() >= learn {
+                    let moved = wrapped(ticks, t0);
+                    if moved.abs() < 20.0 {
+                        x.unusable = true;
+                    } else {
+                        x.ratio = Some(moved / (count - c0));
+                        x.last = Some((ticks, count));
+                    }
+                }
+                continue;
+            };
+            if let Some((t0, c0)) = x.last {
+                let off = (wrapped(ticks, t0) / ratio - (count - c0)).abs();
+                if off * 360.0 / f64::from(self.cpr[i]) > HAND_MOVE_DEGREES {
+                    self.lost = true;
+                    self.homed = false;
+                }
+            }
+            self.aux[i].last = Some((ticks, count));
+        }
         Ok(())
     }
 
@@ -426,6 +734,7 @@ impl<M: Motor> Mount for SkyWatcher<M> {
     fn poll(&mut self) {
         if self.fault.is_none() {
             let _ = self.advance();
+            let _ = self.advance_search();
         }
     }
 
@@ -434,9 +743,9 @@ impl<M: Motor> Mount for SkyWatcher<M> {
             park: true,
             unpark: true,
             home: true,
-            // the EQ8, AZ-EQ6 and AZ-EQ5 have home index sensors, not yet used
-            home_search: false,
+            home_search: self.features.home_sensors,
             set_home: true,
+            absolute_encoders: false,
             sync: true,
             pulse_guide: true,
             set_guide_rate: true,
@@ -447,24 +756,47 @@ impl<M: Motor> Mount for SkyWatcher<M> {
 
     fn status(&mut self) -> Result<Status> {
         self.advance()?;
+        self.advance_search()?;
+        self.check_aux()?;
         let (position, side, axes) = self.sky()?;
-        let at_home = self.slew.is_none() && axes.ra.abs() < 0.01 && axes.dec.abs() < 0.01;
+        let moving = self.slew.is_some() || self.search.is_some();
+        let at_home = !moving && axes.ra.abs() < 0.01 && axes.dec.abs() < 0.01;
+        if self
+            .failed
+            .as_ref()
+            .is_some_and(|(_, at)| at.elapsed() > FAILURE_SHOWN)
+        {
+            self.failed = None;
+        }
+        let fault = self.fault.clone().or_else(|| {
+            self.failed
+                .as_ref()
+                .map(|(why, _)| format!("Home search failed: {why}"))
+        });
         Ok(Status {
             position,
-            position_state: PositionState::Assumed,
+            position_state: if std::mem::take(&mut self.lost) {
+                PositionState::Unknown
+            } else if self.homed {
+                PositionState::Known
+            } else {
+                PositionState::Assumed
+            },
             pier_side: Some(side),
             tracking: self.tracking,
-            slewing: self.slew.is_some(),
+            slewing: moving,
             parked: self.parked,
             at_home,
             pulse_guiding: self.pulse_until.is_some_and(|t| Instant::now() < t),
             guide_rate: Some(self.guide_rate),
-            fault: self.fault.clone(),
+            fault,
         })
     }
 
     fn slew(&mut self, target: Equatorial) -> Result<()> {
         self.refuse_when_parked()?;
+        self.refuse_when_searching()?;
+        self.failed = None;
         let raw = Equatorial::new(
             (target.ra_hours - self.offset.0).rem_euclid(24.0),
             (target.dec_degrees - self.offset.1).clamp(-90.0, 90.0),
@@ -474,6 +806,8 @@ impl<M: Motor> Mount for SkyWatcher<M> {
 
     fn abort(&mut self) -> Result<()> {
         self.slew = None;
+        self.search = None;
+        self.failed = None;
         self.tracking = false;
         // stops go out even after a fault
         let ra = self.motor.talk('L', RA, "");
@@ -555,6 +889,7 @@ impl<M: Motor> Mount for SkyWatcher<M> {
     }
 
     fn park(&mut self) -> Result<()> {
+        self.refuse_when_searching()?;
         self.start_slew(Goal::Park)
     }
 
@@ -565,7 +900,29 @@ impl<M: Motor> Mount for SkyWatcher<M> {
 
     fn find_home(&mut self) -> Result<()> {
         self.refuse_when_parked()?;
+        self.refuse_when_searching()?;
         self.start_slew(Goal::Home)
+    }
+
+    fn search_home(&mut self) -> Result<()> {
+        ensure!(
+            self.features.home_sensors,
+            "The {} has no home sensors to search with",
+            self.identity.model
+        );
+        self.refuse_when_parked()?;
+        self.refuse_when_slewing()?;
+        self.stop_axis(RA, false)?;
+        self.stop_axis(DEC, false)?;
+        self.tracking = false;
+        self.homed = false;
+        self.failed = None;
+        self.search = Some(Search {
+            axis: RA,
+            phase: Phase::Start { restarts: 0 },
+            started: Instant::now(),
+        });
+        Ok(())
     }
 
     fn set_site(&mut self, site: Site) -> Result<()> {
@@ -584,6 +941,10 @@ impl<M: Motor> Mount for SkyWatcher<M> {
         self.cmd('E', RA, &hex24(ZERO))?;
         self.cmd('E', DEC, &hex24(ZERO))?;
         self.offset = (0.0, 0.0);
+        self.homed = false;
+        for a in &mut self.aux {
+            a.last = None;
+        }
         Ok(())
     }
 
@@ -592,12 +953,23 @@ impl<M: Motor> Mount for SkyWatcher<M> {
     }
 
     fn memory(&self) -> Value {
-        json!({"offset": [self.offset.0, self.offset.1], "parked": self.parked})
+        let aux: Vec<Value> = self
+            .aux
+            .iter()
+            .map(|a| json!({"ratio": a.ratio, "last": a.last.map(|(t, c)| [t, c])}))
+            .collect();
+        json!({
+            "offset": [self.offset.0, self.offset.1],
+            "parked": self.parked,
+            "aux": aux,
+        })
     }
 
     /// The parked state always comes back: park is home, where a
-    /// power-on count starts. The sync offset comes back only when the
-    /// controller kept its count.
+    /// power-on count starts. The sync offset, and the last auxiliary
+    /// encoder readings (so that a move by hand while no driver ran is
+    /// seen), come back only when the controller kept its count. The
+    /// encoders' learned scale always comes back.
     fn restore(&mut self, memory: &Value) {
         self.parked = memory["parked"] == true;
         let ra = memory["offset"][0].as_f64().filter(|v| v.abs() < 1.0);
@@ -606,6 +978,17 @@ impl<M: Motor> Mount for SkyWatcher<M> {
             && let (Some(ra), Some(dec)) = (ra, dec)
         {
             self.offset = (ra, dec);
+        }
+        for (a, saved) in self.aux.iter_mut().zip(0..2) {
+            let saved = &memory["aux"][saved];
+            a.ratio = saved["ratio"]
+                .as_f64()
+                .filter(|r| r.is_finite() && *r != 0.0);
+            if !self.power_cycled
+                && let (Some(t), Some(c)) = (saved["last"][0].as_f64(), saved["last"][1].as_f64())
+            {
+                a.last = Some((t, c));
+            }
         }
     }
 }
@@ -913,6 +1296,146 @@ mod tests {
         let s = g.status().unwrap();
         assert!(s.parked && s.at_home, "{s:?}");
         assert_eq!(s.position_state, PositionState::Assumed);
+    }
+
+    /// A simulated EQ8: home sensors and auxiliary encoders.
+    fn eq8() -> simulation::Shared {
+        let mut sim = simulation::new();
+        sim.features = 5;
+        simulation::Shared(std::sync::Arc::new(std::sync::Mutex::new(sim)))
+    }
+
+    fn until(
+        m: &mut SkyWatcher<simulation::Shared>,
+        seconds: u64,
+        f: impl Fn(&Status) -> bool,
+    ) -> Status {
+        let end = Instant::now() + Duration::from_secs(seconds);
+        loop {
+            let s = m.status().unwrap();
+            if f(&s) {
+                return s;
+            }
+            assert!(Instant::now() < end, "timed out: {s:?}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn a_home_search_finds_the_sensors_and_counts_from_them() {
+        let site = Site::new(40.0, -75.0).unwrap();
+        let sim = eq8();
+        let mut m = SkyWatcher::new(sim.clone(), site).unwrap();
+        let c = m.capabilities();
+        assert!(c.home_search && c.set_home && !c.absolute_encoders);
+        away(&mut m);
+        drop(m);
+
+        // the power goes away from home: the count restarts where it stands
+        sim.0.lock().unwrap().power_cycle();
+        let away_ra = sim.0.lock().unwrap().from_home(RA);
+        let away_dec = sim.0.lock().unwrap().from_home(DEC);
+        assert!(away_ra.abs() > 10.0 && away_dec.abs() > 10.0);
+        let mut m = SkyWatcher::new(sim.clone(), site).unwrap();
+        assert!(m.status().unwrap().at_home, "the count says home");
+
+        m.search_home().unwrap();
+        assert!(m.status().unwrap().slewing);
+        assert!(m.slew(Equatorial::new(1.0, 10.0).unwrap()).is_err());
+        let s = until(&mut m, 60, |s| !s.slewing);
+        assert_eq!(s.fault, None);
+        assert!(s.at_home, "{s:?}");
+        assert_eq!(s.position_state, PositionState::Known);
+        for axis in [RA, DEC] {
+            let off = sim.0.lock().unwrap().from_home(axis);
+            assert!(off.abs() < 0.01, "axis {axis} is {off} degrees from home");
+        }
+
+        // and from just past home, the other way
+        sim.0.lock().unwrap().move_by_hand(RA, -1.0);
+        m.search_home().unwrap();
+        until(&mut m, 60, |s| !s.slewing);
+        assert!(sim.0.lock().unwrap().from_home(RA).abs() < 0.01);
+    }
+
+    #[test]
+    fn a_search_that_finds_no_sensor_fails_and_says_why() {
+        let site = Site::new(40.0, -75.0).unwrap();
+        let sim = eq8();
+        let mut m = SkyWatcher::new(sim.clone(), site).unwrap();
+        // the RA axis stands further from its sensor than the search goes
+        sim.0.lock().unwrap().move_by_hand(RA, 150.0);
+        m.search_home().unwrap();
+        let s = until(&mut m, 60, |s| !s.slewing);
+        let fault = s.fault.unwrap_or_default();
+        assert!(
+            fault.contains("No RA home sensor within 100 degrees"),
+            "{fault}"
+        );
+        assert_eq!(s.position_state, PositionState::Assumed);
+        // moving on clears it
+        m.abort().unwrap();
+        assert_eq!(m.status().unwrap().fault, None);
+
+        // a mount without sensors refuses at once
+        let mut m = mount(site);
+        assert!(!m.capabilities().home_search);
+        let e = m.search_home().unwrap_err().to_string();
+        assert!(e.contains("no home sensors"), "{e}");
+    }
+
+    #[test]
+    fn the_auxiliary_encoders_see_a_move_by_hand() {
+        let site = Site::new(40.0, -75.0).unwrap();
+        let sim = eq8();
+        let mut m = SkyWatcher::new(sim.clone(), site).unwrap();
+        // the first long move teaches the encoders' scale
+        away(&mut m);
+        std::thread::sleep(Duration::from_millis(500));
+        let s = m.status().unwrap();
+        assert_eq!(
+            s.position_state,
+            PositionState::Assumed,
+            "tracking is no move by hand"
+        );
+
+        sim.0.lock().unwrap().move_by_hand(DEC, 10.0);
+        assert_eq!(m.status().unwrap().position_state, PositionState::Unknown);
+        // reported once: the worker's guard keeps it
+        assert_eq!(m.status().unwrap().position_state, PositionState::Assumed);
+
+        // a move while no driver ran is seen by the next one
+        let memory = m.memory();
+        drop(m);
+        sim.0.lock().unwrap().move_by_hand(RA, -5.0);
+        let mut m = SkyWatcher::new(sim.clone(), site).unwrap();
+        m.restore(&memory);
+        assert_eq!(m.status().unwrap().position_state, PositionState::Unknown);
+        let memory = m.memory();
+        assert!(memory["aux"][0]["ratio"].as_f64().is_some(), "{memory}");
+
+        // with the guard, until home is found again
+        use regain_mount::guard::Guarded;
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("skywatcher.state.json");
+        let mut g = Guarded::open(Box::new(m), Some(state)).unwrap();
+        sim.0.lock().unwrap().move_by_hand(RA, 20.0);
+        assert_eq!(g.status().unwrap().position_state, PositionState::Unknown);
+        assert_eq!(g.status().unwrap().position_state, PositionState::Unknown);
+        let lst = local_sidereal_time(unix_now(), site.longitude);
+        assert!(g.slew(Equatorial::new(lst, 30.0).unwrap()).is_err());
+        g.search_home().unwrap();
+        let end = Instant::now() + Duration::from_secs(60);
+        let s = loop {
+            let s = g.status().unwrap();
+            if !s.slewing {
+                break s;
+            }
+            assert!(Instant::now() < end, "{s:?}");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert_eq!(s.position_state, PositionState::Known);
+        assert!(sim.0.lock().unwrap().from_home(RA).abs() < 0.01);
     }
 
     #[test]
