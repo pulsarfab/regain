@@ -19,6 +19,12 @@
 //! as finished only once the mount has been seen moving and has stopped at
 //! its zero position: a mount that lost power reports itself at zero
 //! wherever it stands.
+//!
+//! `:Q#` answers `1` too. A stop is sent at once whatever else is
+//! outstanding, its reply is read with the usual timeout, and one that
+//! comes later is taken off the next status reply in the same way. A
+//! mount that says nothing to a stop is not a fault by itself: the status
+//! read after it tells whether the mount is still there.
 use anyhow::{Context, Result, bail, ensure};
 use regain_mount::lx200::{Exchange, Reply, Session};
 use regain_mount::{
@@ -79,6 +85,8 @@ pub fn has_home_sensors(model: &str) -> bool {
 const SEARCH_TIMEOUT: Duration = Duration::from_secs(180);
 /// A search the mount accepted must have started moving by then.
 const SEARCH_START: Duration = Duration::from_secs(15);
+/// How much later than the timeout a stop's reply may still come.
+const STOP_LATE: Duration = Duration::from_secs(10);
 /// How long a failed search's reason is reported in the status.
 const FAILURE_SHOWN: Duration = Duration::from_secs(30);
 
@@ -88,6 +96,14 @@ struct Search {
     started: Instant,
     from: Equatorial,
     moved: bool,
+}
+
+/// One-byte replies that have not come: each may precede a later reply,
+/// until this time.
+#[derive(Debug, Clone, Copy)]
+struct Strays {
+    count: usize,
+    until: Instant,
 }
 
 /// `:GLS#`'s system status digit.
@@ -172,9 +188,8 @@ pub struct IoptronMount<E: Exchange> {
     homed: bool,
     /// Why the last home search failed, and when.
     failed: Option<(String, Instant)>,
-    /// `:MSH#`'s reply has not come: it may precede a later reply, until
-    /// this time.
-    stray_until: Option<Instant>,
+    /// Replies to `:MSH#` and `:Q#` that have not come.
+    strays: Option<Strays>,
 }
 
 impl<E: Exchange> IoptronMount<E> {
@@ -204,7 +219,7 @@ impl<E: Exchange> IoptronMount<E> {
             search: None,
             homed: false,
             failed: None,
-            stray_until: None,
+            strays: None,
         };
         mount.status()?;
         Ok(mount)
@@ -219,24 +234,66 @@ impl<E: Exchange> IoptronMount<E> {
         self.session.inner_mut()
     }
 
-    /// Sends a status query whose reply starts with a sign, taking off a
-    /// late `:MSH#` reply that came ahead of it.
+    /// How many one-byte replies may still precede a later one.
+    fn strays(&mut self) -> usize {
+        self.strays = self
+            .strays
+            .filter(|s| s.count > 0 && Instant::now() <= s.until);
+        self.strays.map_or(0, |s| s.count)
+    }
+
+    /// Expects one more late reply, for so long.
+    fn expect_stray(&mut self, wait: Duration) {
+        let count = self.strays() + 1;
+        let until = Instant::now() + wait;
+        let until = self.strays.map_or(until, |s| s.until.max(until));
+        self.strays = Some(Strays { count, until });
+    }
+
+    /// Late replies have come and been read.
+    fn took_strays(&mut self, taken: usize) {
+        if let Some(s) = &mut self.strays {
+            s.count = s.count.saturating_sub(taken);
+        }
+    }
+
+    /// Sends a status query whose reply starts with a sign, taking off
+    /// late replies that came ahead of it.
     fn query(&mut self, command: &str, length: usize) -> Result<String> {
         let mut r = self.session.send(command, Reply::Hash)?;
-        if self.stray_until.is_some_and(|t| Instant::now() > t) {
-            self.stray_until = None;
-        }
-        if self.stray_until.is_some()
-            && r.len() == length + 1
-            && (r.starts_with('0') || r.starts_with('1'))
+        let extra = r.len().saturating_sub(length);
+        if extra > 0
+            && extra <= self.strays()
+            && r.bytes().take(extra).all(|b| matches!(b, b'0' | b'1'))
         {
-            self.stray_until = None;
-            if r.starts_with('0') && self.search.is_some() {
+            self.took_strays(extra);
+            // only a search is ever refused; a stop answers 1
+            if r[..extra].contains('0') && self.search.is_some() {
                 self.fail("The mount refused the home search");
             }
-            r.remove(0);
+            r.drain(..extra);
         }
         Ok(r)
+    }
+
+    /// Stops all motion, and reads the mount's `1` so that it cannot be
+    /// taken for the start of the next reply.
+    fn stop(&mut self) -> Result<()> {
+        if self.session.fault().is_some() {
+            // the replies are out of step already, and only stops are sent
+            return self.session.stop(":Q#");
+        }
+        let earlier = self.strays();
+        self.expect_stray(STOP_LATE);
+        let Some(r) = self.session.send_late(":Q#")? else {
+            return Ok(());
+        };
+        self.took_strays(1);
+        // with a search's reply still to come, this byte is that one
+        if r == "1" || (r == "0" && earlier > 0) {
+            return Ok(());
+        }
+        Err(self.session.latch(format!("Unexpected reply {r:?} to :Q#")))
     }
 
     fn system(&mut self) -> Result<System> {
@@ -283,7 +340,7 @@ impl<E: Exchange> IoptronMount<E> {
         } else if !search.moved && elapsed > SEARCH_START {
             self.fail("The mount did not move for the home search");
         } else if elapsed > SEARCH_TIMEOUT {
-            self.session.stop(":Q#")?;
+            self.stop()?;
             self.fail("The home search took too long and was stopped");
         }
         Ok(())
@@ -326,7 +383,7 @@ impl<E: Exchange> Mount for IoptronMount<E> {
             parse_position(&r).map_err(|e| self.session.latch(format!("{e:#}")))?;
         // the guide rate reply is digits, which a late byte would join:
         // it is not asked for while one may come
-        if self.stray_until.is_none() {
+        if self.strays() == 0 {
             let rate = self.session.send(":AG#", Reply::Hash)?;
             self.guide_rate = (rate.len() == 4)
                 .then(|| digits(&rate[..2]).ok())
@@ -379,7 +436,7 @@ impl<E: Exchange> Mount for IoptronMount<E> {
     fn abort(&mut self) -> Result<()> {
         self.search = None;
         self.failed = None;
-        self.session.stop(":Q#")
+        self.stop()
     }
 
     fn set_tracking(&mut self, enabled: bool) -> Result<()> {
@@ -462,7 +519,7 @@ impl<E: Exchange> Mount for IoptronMount<E> {
                     .session
                     .latch(format!("Unexpected reply {r:?} to :MSH#")));
             }
-            None => self.stray_until = Some(Instant::now() + SEARCH_TIMEOUT),
+            None => self.expect_stray(SEARCH_TIMEOUT),
         }
         self.homed = false;
         self.search = Some(Search {
@@ -556,6 +613,129 @@ mod tests {
         let s = m.status().unwrap();
         assert_eq!(s.guide_rate, Some(0.5));
         assert!(m.fault().is_none());
+    }
+
+    /// A mount at the end of a wire, which answers in order and `:Q#` only
+    /// after `stop_delay`.
+    struct Wire {
+        stop_delay: Duration,
+        /// Replies on their way, with the time each arrives.
+        coming: std::collections::VecDeque<(Instant, u8)>,
+        written: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    }
+    impl std::io::Write for Wire {
+        fn write(&mut self, command: &[u8]) -> std::io::Result<usize> {
+            let command = std::str::from_utf8(command).unwrap();
+            self.written.lock().unwrap().push(command.into());
+            let (reply, delay) = match command {
+                ":MountInfo#" => ("0040", Duration::ZERO),
+                ":FW1#" => ("210105210105#", Duration::ZERO),
+                ":GLS#" => ("-2700000046800000110511#", Duration::ZERO),
+                ":GEP#" => ("+1620000001620000011#", Duration::ZERO),
+                ":AG#" => ("5050#", Duration::ZERO),
+                ":ST0#" => ("1", Duration::ZERO),
+                ":Q#" => ("1", self.stop_delay),
+                c => panic!("{c}"),
+            };
+            let mut at = Instant::now() + delay;
+            if let Some((last, _)) = self.coming.back() {
+                at = at.max(*last);
+            }
+            self.coming.extend(reply.bytes().map(|b| (at, b)));
+            Ok(command.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    impl std::io::Read for Wire {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            match self.coming.front() {
+                Some((at, b)) if *at <= Instant::now() => {
+                    buf[0] = *b;
+                    self.coming.pop_front();
+                    Ok(1)
+                }
+                _ => {
+                    std::thread::sleep(Duration::from_millis(1));
+                    Err(std::io::ErrorKind::TimedOut.into())
+                }
+            }
+        }
+    }
+    impl regain_mount::link::Link for Wire {
+        fn clear_input(&mut self) -> Result<()> {
+            let now = Instant::now();
+            self.coming.retain(|(at, _)| *at > now);
+            Ok(())
+        }
+    }
+    type Written = std::sync::Arc<std::sync::Mutex<Vec<String>>>;
+    fn wired(stop_delay: Duration) -> (IoptronMount<regain_mount::lx200::Lx200>, Written) {
+        let written = Written::default();
+        let wire = Wire {
+            stop_delay,
+            coming: Default::default(),
+            written: written.clone(),
+        };
+        let lx = regain_mount::lx200::Lx200::new(
+            Box::new(wire),
+            Duration::from_millis(500),
+            Duration::ZERO,
+        );
+        (IoptronMount::new(lx).unwrap(), written)
+    }
+
+    #[test]
+    fn a_stop_takes_its_reply_off_the_wire() {
+        let (mut m, written) = wired(Duration::from_millis(50));
+        for _ in 0..3 {
+            m.abort().unwrap();
+            let s = m.status().unwrap();
+            assert_eq!(s.fault, None);
+            assert_eq!(s.guide_rate, Some(0.5));
+        }
+        let stops = |w: &Written| w.lock().unwrap().iter().filter(|c| *c == ":Q#").count();
+        assert_eq!(stops(&written), 3, "a stop is sent once");
+    }
+
+    #[test]
+    fn a_stop_reply_later_than_the_timeout_spoils_nothing() {
+        let (mut m, _) = wired(Duration::from_millis(700));
+        m.abort().unwrap();
+        let s = m.status().unwrap();
+        assert_eq!(s.fault, None);
+        m.set_tracking(false).unwrap();
+        assert_eq!(m.status().unwrap().fault, None);
+        assert!(m.fault().is_none());
+    }
+
+    #[test]
+    fn late_replies_to_a_search_and_to_its_stop_are_both_taken_off() {
+        let mut sim = simulation::new();
+        sim.late_search_reply = true;
+        sim.late_stop_reply = true;
+        let mut m = IoptronMount::new(sim).unwrap();
+        m.search_home().unwrap();
+        assert!(m.status().unwrap().slewing);
+        m.abort().unwrap();
+        let s = m.status().unwrap();
+        assert!(!s.slewing, "{s:?}");
+        assert_eq!(s.fault, None);
+        assert_eq!(s.position_state, PositionState::Assumed);
+        let s = m.status().unwrap();
+        assert_eq!(s.guide_rate, Some(0.5));
+        assert!(m.fault().is_none());
+    }
+
+    #[test]
+    fn a_stop_is_sent_after_a_fault() {
+        let (mut m, written) = wired(Duration::ZERO);
+        m.session.latch("lost");
+        m.abort().unwrap();
+        assert_eq!(written.lock().unwrap().last().unwrap(), ":Q#");
+        assert_eq!(m.fault(), Some("lost"));
+        assert!(m.status().is_err());
     }
 
     #[test]

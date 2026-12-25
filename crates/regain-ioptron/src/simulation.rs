@@ -13,7 +13,10 @@ pub struct Simulation {
     /// `:MSH#` answers only when the search ends, as one field report has
     /// it; the byte then comes ahead of the next reply.
     pub late_search_reply: bool,
-    late: Option<String>,
+    /// `:Q#` answers only ahead of the next reply.
+    pub late_stop_reply: bool,
+    /// The late replies to come.
+    late: String,
     /// A home search runs its axes off and back until then.
     search_until: Option<Instant>,
     target: (Option<f64>, Option<f64>),
@@ -34,7 +37,8 @@ pub fn new() -> Simulation {
         mount,
         code: "0040".into(),
         late_search_reply: false,
-        late: None,
+        late_stop_reply: false,
+        late: String::new(),
         search_until: None,
         target: (None, None),
         log: Vec::new(),
@@ -212,20 +216,25 @@ impl Exchange for Simulation {
             Reply::Hash => full.strip_suffix('#').unwrap_or_default().to_owned(),
         };
         // a late search reply comes once the search has ended
-        if reply != Reply::None
-            && !self.busy()
-            && let Some(late) = self.late.take()
-        {
-            r.insert_str(0, &late);
+        if reply != Reply::None && !self.busy() {
+            r.insert_str(0, &std::mem::take(&mut self.late));
         }
         Ok(r)
     }
     fn exchange_late(&mut self, command: &str) -> Result<Option<String>> {
-        if !self.late_search_reply {
+        let late = if command == ":Q#" {
+            self.late_stop_reply
+        } else {
+            self.late_search_reply
+        };
+        if !late {
             return self.exchange(command, Reply::Byte).map(Some);
         }
-        let r = self.exchange(command, Reply::Byte)?;
-        self.late = Some(r);
+        // sent without reading, so that earlier late replies stay ahead
+        check_command(command)?;
+        self.log.push(command.to_owned());
+        let r = self.answer(&command[1..command.len() - 1], Instant::now())?;
+        self.late.push_str(&r);
         Ok(None)
     }
     fn read_hash(&mut self) -> Result<String> {
